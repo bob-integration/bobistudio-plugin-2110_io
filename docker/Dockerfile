@@ -56,11 +56,23 @@ RUN git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT" \
  && "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
 RUN git clone --depth 1 --branch "${MXL_REF}" https://github.com/dmf-mxl/mxl.git /src/mxl
 WORKDIR /src/mxl
+# Pinned instruction set, never the build machine's (2026-11-28, image registry: an image is built
+# ONCE and pulled by every node). MXL's CMake picked -march=native here: an image built on a recent CPU
+# could die in SIGILL on an older node. Same wrappers as plugins/_compute_runtime/Dockerfile (why a
+# wrapper and not CMAKE_C_FLAGS: explained there): baseline x86-64-v2, variant x86-64-v3 below.
+RUN for a in v2 v3; do \
+      { echo '#!/bin/sh'; echo "exec /usr/bin/gcc \"\$@\" -march=x86-64-$a"; } > /usr/local/bin/cc-$a; \
+      { echo '#!/bin/sh'; echo "exec /usr/bin/g++ \"\$@\" -march=x86-64-$a"; } > /usr/local/bin/cxx-$a; \
+      chmod +x /usr/local/bin/cc-$a /usr/local/bin/cxx-$a; \
+    done \
+ && tail -1 /usr/local/bin/cc-v2 && tail -1 /usr/local/bin/cc-v3 \
+ && /usr/local/bin/cc-v2 -x c -c /dev/null -o /dev/null \
+ && /usr/local/bin/cc-v3 -x c -c /dev/null -o /dev/null
 RUN cmake -S . -B build -G Ninja \
       -DCMAKE_MAKE_PROGRAM=/usr/bin/ninja \
       -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+      -DCMAKE_C_COMPILER=/usr/local/bin/cc-v2 -DCMAKE_CXX_COMPILER=/usr/local/bin/cxx-v2 \
       -DBUILD_SHARED_LIBS=ON -DBUILD_TOOLS=ON \
       -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DBUILD_UTILS=OFF \
       -DMXL_ENABLE_FABRICS_OFI=ON \
@@ -87,6 +99,18 @@ RUN git apply --verbose /tmp/mxl-planar-type.patch \
  && git apply --verbose /tmp/mxl-fabrics-fence-notification.patch \
  && cmake --build build -j"$(nproc)" \
  && cmake --install build
+# x86-64-v3 variant (AVX2), loaded by the dynamic linker from glibc-hwcaps on a capable CPU.
+RUN cmake -S . -B build-v3 -G Ninja \
+      -DCMAKE_MAKE_PROGRAM=/usr/bin/ninja \
+      -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=/usr/local/bin/cc-v3 -DCMAKE_CXX_COMPILER=/usr/local/bin/cxx-v3 \
+      -DBUILD_SHARED_LIBS=ON -DBUILD_TOOLS=ON \
+      -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DBUILD_UTILS=OFF \
+      -DMXL_ENABLE_FABRICS_OFI=ON \
+      -DCMAKE_INSTALL_PREFIX=/opt/mxl-install-v3 \
+ && cmake --build build-v3 -j"$(nproc)" \
+ && cmake --install build-v3
 
 # ---------------------------------------------------------------- image finale : runtime MTL
 FROM debian:trixie
@@ -234,6 +258,8 @@ RUN mkdir -p /src/MTL && cd /src/MTL \
  && python3 /tmp/patch_dev_link_wait.py \
  && python3 /tmp/patch_epoch_shift.py \
  && python3 /tmp/patch_ice_tm_move_retry.py \
+ && sed -i 's|^\([[:space:]]*\)meson build |\1meson build -Dcpu_instruction_set=x86-64-v2 |' script/build_dpdk.sh \
+ && grep -q 'meson build -Dcpu_instruction_set=x86-64-v2 ' script/build_dpdk.sh \
  && MTL_PREFIX_ARGS="-Dtests=false" ./script/build_dpdk.sh -f \
  && ./build.sh || true \
  && ldconfig \
@@ -242,7 +268,12 @@ RUN mkdir -p /src/MTL && cd /src/MTL \
  # Assertions chemin DPDK/vfio (chantier narrow) : le build E810-only doit fournir le PMD
  # ice DPDK et le bus PCI (BDF/vfio). Échec de build immédiat si l'un manque.
  && test -n "$(find /usr/local/lib -name 'librte_net_ice*' | head -1)" \
- && test -n "$(find /usr/local/lib -name 'librte_bus_pci*' | head -1)"
+ && test -n "$(find /usr/local/lib -name 'librte_bus_pci*' | head -1)" \
+ # Pinned instruction set (2026-11-28): DPDK's meson defaults to the BUILD machine's CPU, and its
+ # flags reach libmtl and mtl_rx through pkg-config. MTL_PREFIX_ARGS cannot carry it (build_dpdk.sh
+ # passes it as ONE quoted argument), hence the sed above. Fails the build if it did not take.
+ && pkg-config --cflags libdpdk | grep -q -- '-march=x86-64-v2' \
+ && ! pkg-config --cflags libdpdk mtl | grep -q -- '-march=native'
 
 # 3) MtlManager (requis pour AF_XDP) : meson clang BPF a besoin de l'include multiarch.
 RUN cd /src/MTL/manager \
@@ -259,6 +290,7 @@ RUN cd /src/MTL/manager \
 COPY --from=mxl-builder /opt/mxl-install/lib/     /usr/local/lib/
 COPY --from=mxl-builder /opt/mxl-install/bin/     /usr/local/bin/
 COPY --from=mxl-builder /opt/mxl-install/include/ /usr/local/include/
+COPY --from=mxl-builder /opt/mxl-install-v3/lib/ /usr/local/lib/glibc-hwcaps/x86-64-v3/
 COPY --from=mxl-builder /opt/libfabric/lib/libfabric.so* /usr/local/lib/
 RUN ldconfig
 
