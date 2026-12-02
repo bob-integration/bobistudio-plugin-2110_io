@@ -365,6 +365,9 @@ HEIGHT     = int(os.environ.get("HEIGHT") or 720)
 FPS        = float(os.environ.get("FPS") or 25)
 CHROMA     = str(os.environ.get("CHROMA") or "422")
 BIT_DEPTH  = int(os.environ.get("BIT_DEPTH") or 10)
+# Sample depth of every video stream the engine sends (mtl_rx: ST20_FMT_YUV_422_10BIT, all TX
+# sessions). Declared as is in the SDP; BIT_DEPTH is the MXL pipeline depth, not the wire's.
+_WIRE_DEPTH = 10
 MTL_RX     = os.environ.get("MTL_RX_BIN") or "/usr/local/bin/mtl_rx"
 HDR        = 64
 SDP_DIR    = "/tmp"
@@ -2870,6 +2873,29 @@ def _fps_str(fps):
     f = round(float(fps or 25), 2)
     return _FR.get(f) or (str(int(f)) if float(f).is_integer() else "{}/1001".format(int(round(f + 1))))
 
+def _troff_us(fps, height, interlaced, shift_us):
+    """TROFF to declare in the SDP (microseconds), or None when the sender is on TRO_DEFAULT.
+
+    TRO_DEFAULT (ST 2110-21:2022 §6.3.2, §6.3.3 table 1) as a fraction of the FRAME period:
+    progressive 43/1125 (height >= 1080) or 28/750 ; interlaced INT((L - height) / 2) / L with
+    L = 1125, 625 or 525 total lines. The shift is the one libmtl applies: patch_epoch_shift
+    clamps it to half the period of the session (a field when interlaced)."""
+    shift_us = int(shift_us or 0)
+    fps = float(fps or 0)
+    if shift_us <= 0 or fps <= 0:
+        return None
+    frame_us = 1e6 / fps
+    height = int(height or 0)
+    if interlaced:
+        total = 1125 if height > 576 else 625 if height > 486 else 525
+        tro = ((total - height) // 2) / float(total) * frame_us
+        period_us = frame_us / 2.0
+    else:
+        tro = (43.0 / 1125.0 if height >= 1080 else 28.0 / 750.0) * frame_us
+        period_us = frame_us
+    return int(round(tro + min(float(shift_us), period_us / 2.0)))
+
+
 def _tx_sdp(i, t):
     """SDP ST 2110-20 d'un slot TX. Si mcast2/udp_port2 présents (SMPTE 2022-7),
     génère un unique SDP avec deux sections m=video (leg0 + leg1)."""
@@ -2892,17 +2918,12 @@ def _tx_sdp(i, t):
     # la session (`ops.transport_pacing`) vivait ailleurs : rien ne reliait les deux. On pouvait
     # donc émettre en wide en annonçant narrow, ce qui est précisément la promesse que le récepteur
     # fait payer. La même valeur alimente maintenant la session ET la déclaration.
-    # depth : la PROFONDEUR RÉELLEMENT ÉMISE (`t["bd"]`, celle de la session mtl_rx), jamais une
-    # constante. C'était `depth=10` littéral jusqu'en 0.80.2 — sur un site câblé en 8 bits de bout
-    # en bout (murs en bit_depth=8, sessions TX en BIT_DEPTH=8) le SDP annonçait donc du 10 bits
-    # qu'on n'émettait pas. En 4:2:2 le groupe de 2 pixels pèse 4 octets en 8 bits contre 5 en
-    # 10 bits : un récepteur qui CROIT la déclaration attend 25 % de données en plus par trame et
-    # ne peut que se tromper — mal parser, refuser le flux, ou compter la différence en paquets
-    # manquants. Constaté à Horace le 2026-08-06 ; ce récepteur-là déduit la structure réelle des
-    # paquets et tolère l'écart, mais c'est de la chance, pas de la conformité.
-    # Même défaut, même correctif que `TP=` juste en dessous : la valeur qui alimente la SESSION
-    # alimente la DÉCLARATION.
-    bd = int(t.get("bd") or BIT_DEPTH)
+    # depth: the depth ON THE WIRE, which is not the session's pipeline depth. mtl_rx packs every
+    # TX session to ST20_FMT_YUV_422_10BIT (an 8-bit source is shifted up before packing), so the
+    # stream is always 10-bit. Until 2026-12-02 this declared `t["bd"]`, the pipeline depth: an
+    # output set to bit_depth=8 announced depth=8 and sent 10-bit pgroups (5 bytes per 2 pixels
+    # instead of 4) — a receiver that trusts the SDP misparses every line.
+    bd = _WIRE_DEPTH
     fmtp  = ("sampling=YCbCr-4:2:2; width={w}; height={h}; exactframerate={fr}; depth={bd}; "
              "{scan}TCS=SDR; colorimetry=BT709; RANGE=NARROW; "
              "PM=2110GPM; SSN=ST2110-20:2017; TP={tp};").format(
@@ -2913,12 +2934,13 @@ def _tx_sdp(i, t):
     # si le SDP n'en porte pas.
     ssrc = _ssrc("{}:tx:v:{}".format(HOSTNAME, i))
     ssrc_line = "a=ssrc:{} cname:{}\r\n".format(ssrc, HOSTNAME)
-    # TROFF (ST 2110-21) : déclaré SEULEMENT en émission décalée (epoch_shift_us > 0). Valeur en
-    # ticks d'horloge média (90 kHz) = TROFF standard (43/1125 × période trame ≈ 3440/fps ticks)
-    # + décalage de grille. Sans décalage on n'émet pas la ligne (défaut normatif implicite).
-    _shift_us = int(t.get("epoch_shift_us") or 0)
-    troff_line = ("a=troff:{}\r\n".format(int(round(3440.0 / _fps + _shift_us * 0.09)))
-                  if _shift_us > 0 else "")
+    # TROFF (ST 2110-21:2022 §8.2): a Media Type parameter of the a=fmtp clause, a positive
+    # integer number of microseconds, declared only when the sender leaves TRO_DEFAULT
+    # (epoch_shift_us > 0). Until 2026-11-28 it went out as a separate `a=troff:` line in 90 kHz
+    # ticks, which no receiver reads.
+    _troff = _troff_us(_fps, h, interlaced, int(t.get("epoch_shift_us") or 0))
+    if _troff is not None:
+        fmtp += " TROFF={};".format(_troff)
     leg0 = (
         "m=video {port} RTP/AVP {pt}\r\n"
         "c=IN IP4 {mcast}/255\r\n"
@@ -2926,13 +2948,12 @@ def _tx_sdp(i, t):
         "{sfilter}"
         "a=rtpmap:{pt} raw/90000\r\n"
         "a=fmtp:{pt} {fmtp}\r\n"
-        "{troff}"
         "{refclk}"
         "a=mediaclk:direct=0\r\n"
         "{ssrc}"
     ).format(port=int(t.get("udp_port") or 0), pt=pt, mcast=t.get("mcast") or "0.0.0.0",
              sfilter=_sf_line(t.get("mcast"), sip),
-             fmtp=fmtp, troff=troff_line, refclk=_LOCALMAC_REFCLK, ssrc=ssrc_line,
+             fmtp=fmtp, refclk=_LOCALMAC_REFCLK, ssrc=ssrc_line,
              mid="a=mid:PRIMARY\r\n" if dual else "")
     grp = "a=group:DUP PRIMARY SECONDARY\r\n" if dual else ""
     sdp = "v=0\r\no=- {origin} IN IP4 {sip}\r\ns={hn} TX{i}\r\nt=0 0\r\n{grp}".format(
@@ -2945,12 +2966,11 @@ def _tx_sdp(i, t):
             "{sfilter}"
             "a=rtpmap:{pt} raw/90000\r\n"
             "a=fmtp:{pt} {fmtp}\r\n"
-            "{troff}"
             "{refclk}"
             "a=mediaclk:direct=0\r\n"
             "{ssrc}"
         ).format(port=int(t["udp_port2"]), pt=pt, mcast=t["mcast2"],
-                 sfilter=_sf_line(t["mcast2"], sip1), fmtp=fmtp, troff=troff_line,
+                 sfilter=_sf_line(t["mcast2"], sip1), fmtp=fmtp,
                  refclk=_LOCALMAC_REFCLK, ssrc=ssrc_line)
         sdp += leg1
     return sdp
@@ -3208,7 +3228,11 @@ def _write_config(sessions):
     _tx_queues_alloc = sum(p["tx_queues"] for p in ports)
     _ports_alloc = ports     # réservation par port (stats :8080 nic.ports + figée au lancement)
     _ports_demand = demand   # demande réelle par port (décision de relance vs _ports_reserved)
-    with open(_CONFIG_PATH, "w") as f:
+    # Written beside the config then renamed over it: the daemon polls this file every 0.5 s and
+    # silently skips a JSON it cannot parse, so a file caught half-written was lost until the
+    # next change (2026-11-28, found by reading; never observed).
+    _tmp = _CONFIG_PATH + ".tmp"
+    with open(_tmp, "w") as f:
         # `ports` = source de vérité (mtl_rx le lit en priorité). iface/sip/rx_queues/tx_queues
         # scalaires = repli rétro-compat (1ʳᵉ NIC) pour un mtl_rx antérieur au multi-port.
         # Le "pmd" GLOBAL reste "af_xdp" (repli rétro-compat) ; le PMD réel est PAR PORT
@@ -3230,9 +3254,10 @@ def _write_config(sessions):
     global _cfg_stamp
     _cfg_stamp = max(int(time.time()), _cfg_stamp + 1)
     try:
-        os.utime(_CONFIG_PATH, (_cfg_stamp, _cfg_stamp))
+        os.utime(_tmp, (_cfg_stamp, _cfg_stamp))
     except Exception:
         pass
+    os.replace(_tmp, _CONFIG_PATH)
 
 
 def _launch_mtl():

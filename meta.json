@@ -1,7 +1,38 @@
 {
-  "version": "0.108.2",
-  "date": "2026-11-09",
+  "version": "0.108.9",
+  "date": "2026-12-02",
   "changes": {
+    "Corrections du moteur sur E810 (0.108.9)": [
+      "★ Le moteur ne plante plus quand la source d'une sortie change de format : une image source plus petite que la sortie (champ entrelacé lu par une sortie progressive, autre résolution) était convertie quand même, et la lecture dépassait la fin de l'image (cinq plantages relevés sur dl-360-1 les 26/11 et 29/11). L'image est maintenant refusée, la sortie répète la dernière bonne image ; compteur src_short sur :8080.",
+      "★ Une sortie entrelacée (ou en image entière) émettait son contenu avec 200 ms de retard en 1080i50 : la file d'émission de libmtl avait 8 tampons, remplis dès leur retour et envoyés dans l'ordre, soit un champ de retard par tampon. Elle en a maintenant 3.",
+      "Le SDP d'une sortie vidéo annonce depth=10 : le moteur émet toujours en 10 bits sur le fil. Une sortie réglée en 8 bits annonçait depth=8.",
+      "TROFF est déclaré dans a=fmtp, en microsecondes (ST 2110-21 §8.2), au lieu d'une ligne a=troff que personne ne lit.",
+      "La configuration du moteur est écrite de façon atomique : le moteur ne peut plus lire un fichier à moitié écrit."
+    ],
+    "Sommeil des ordonnanceurs, à l'essai (0.108.8)": [
+      "Variable SCH_TASKLET_SLEEP, éteinte par défaut : un ordonnanceur libmtl peut dormir quand ses tâches sont terminées au lieu d'occuper son cœur à 100 %. L'ordonnanceur système, qui porte le PTP, reste en attente active (SCH_SYS_SLEEP=1 pour le laisser dormir). SCH_SLEEP_US impose une durée de sommeil. Sans effet tant que la variable n'est pas posée."
+    ],
+    "libmxl sur la branche de maintenance release/v1.1 (0.108.7)": [
+      "libmxl passe de v1.1.0 à la branche release/v1.1 (commit a45b647 du 26/11), comme bobi-compute et bobi-media : une seule version de libmxl sur le bus. Corrections amont des tranches à l'ouverture d'un grain (remise à zéro, réouverture à l'index courant, saut d'un anneau entier). Nos quatre correctifs MXL s'appliquent sans changement."
+    ],
+    "Image au jeu d'instructions épinglé (0.108.6)": [
+      "DPDK, libmtl et libmxl sont compilés en x86-64-v2 (variante v3 de libmxl dans glibc-hwcaps) au lieu du jeu d'instructions de la machine de construction : une même image peut servir tous les nœuds. La construction échoue si l'épingle n'a pas pris. Aucun changement fonctionnel."
+    ],
+    "Moteur rebâti sur MTL v26.09 et DPDK 26.07 (0.108.5)": [
+      "★ libmtl monte de 32b1b4e9 (3 juillet, 256 commits de retard) à la release v26.09 (commit 9762c314), et DPDK de 26.03 à 26.07. Trois corrections amont de mt_ptp.c touchent directement les nœuds 2110 : le t3 du Delay_Req n'est plus lu en boucle 50 µs au risque d'une valeur PÉRIMÉE quand la file TX est chargée (lecture asynchrone, t3 > t2 exigé) ; les horodatages RX ne reçoivent plus la somme de toutes les corrections du PHC (« re-adding grows without bound » : les verdicts de conformité 2110-21 des récepteurs en étaient faussés) ; un résultat PTP ne peut plus être appliqué deux fois.",
+      "Nos 22 patches revus un par un contre la nouvelle source : 16 s'appliquent tels quels, dont les 8 patches PTP. Réancrés : la garde de blocage TX (la 26.09 diffère la reprise de file au lieu de la lancer sur place), la récupération de famine (la 26.09 libère désormais les mbufs tenus avant de remplacer les pools : cette étape amont reste DANS le bloc de démontage), le comptage sans perte des fenêtres de recommit (sur video_trs_burst_succ, nouveau point unique de succès), et epoch_shift (la 26.09 ne décale toujours que l'horodatage RTP, jamais la fenêtre d'émission : le patch reste nécessaire).",
+      "Retiré : patch_st40_afxdp_port, devenu sans objet — la 26.09 a réécrit le pipeline ANC en réception, le transport lit chaque port sur sa propre file et ne consulte plus mbuf->port. À confirmer sur un nœud AF-XDP portant de l'ANC.",
+      "Patch DPDK ice_tm (réessai du déplacement de file) régénéré pour 26.07 et vérifié SANS flou : appliqué en floutant, l'ancien diff aurait libéré deux fois le tampon de la commande admin, DPDK 26.07 le libérant juste après l'appel. Il refuse désormais toute autre version de DPDK.",
+      "Non-régression du servo PTP sur le vrai code C : les huit scénarios du banc (tools/bancs/banc_phc_servo/) donnent des résultats identiques au chiffre près entre l'ancienne base et la 26.09."
+    ],
+    "Horloge PTP d'un nœud DPDK : le servo du PHC est borné, et seul le domaine configuré est écouté (0.108.4)": [
+      "★ Servo du PHC (PHC ← grand maître) BORNÉ, comme le servo phc2sys l'avait été le 17/10 : demande de fréquence écrêtée à ±500 ppm avec anti-windup, et au-delà de 1 ms d'écart le servo se ré-acquiert au lieu d'intégrer. Mesuré sur dl360-1 le 11/11 : un épisode montait 54 ms → 512 ms → −576 s, le servo de libmtl n'ayant ni borne ni anti-windup et restant verrouillé pour toujours.",
+      "Barrière anti-aberration réparée : sa fenêtre suivait la moyenne des écarts, soit 14 à 65 ns pour une horloge saine — 70 à 80 % des mesures saines du port rouge rejetées. Plancher de 100 µs dans tous les cas (la constante de libmtl elle-même). Et un rejet est désormais effectif sur tous les ports : sur le port phc2sys, la mesure rejetée était APPLIQUÉE quand même, une branche morte en amont que notre patch du 30/08 avait réveillée.",
+      "Filtre de domaine PTP : libmtl adoptait le domaine du premier Sync venu et, sans BMCA, prenait pour maître le premier Announce entendu, quel que soit son domaine. Le domaine configuré (node_interfaces.ptp_domain, à défaut le réglage ptp_domain, 127) est transmis par la variable PTP_DOMAIN et tout autre domaine est écarté avant le choix du maître. Étape 1 de docs/chantiers/BMCA_LIBMTL.md.",
+      "L'offset UTC suit le maître courant (il était figé à la première annonce) et le drapeau currentUtcOffsetValid est journalisé : le −88 publié sur dl360-1 est bien ce qu'annonce l'horloge frontière, vérifié en compilant la structure Announce (offset à l'octet 44, conforme).",
+      "Prouvé sur le vrai code C (tools/bancs/banc_phc_servo/ : ~840 lignes de mt_ptp.c, deux instances sur un PHC partagé ; et un test des deux fonctions d'aiguillage patchées, contrôlé par mutation). Le bornage ne raccourcit pas un épisode dont la source reste dégradée : il en limite l'amplitude.",
+      "0.108.3 n'existe pas : ce numéro a désigné un essai retiré le 11/11 (un seul port écrivant le PHC, patch_ptp_single_servo.py, non câblé), dont l'image reste sur le nœud."
+    ],
     "Version minimale du cœur déclarée (0.108.2)": [
       "Le manifeste déclare `requires.core_min` = 0.9.8 : l'orchestrateur refuse de l'installer sur un cœur plus ancien et le dit. Valeur = le cœur avec lequel la version précédente a été faite. Rien ne change dans le conteneur : rien à redéployer."
     ],
@@ -48,7 +79,7 @@
       "TOUTE NOUVELLE CLÉ DE `write_stats` DOIT ÊTRE AJOUTÉE À CETTE LISTE — la consigne est maintenant écrite sur place, à l'endroit où on l'oublie."
     ],
     "★★★ Le port 2110 répond au ping — et le banc était au mauvais endroit (0.101.0)": [
-      "MESURÉ depuis une SVI du leaf, DANS le même domaine L2 que le port : 198.51.100.201 et .202 répondent, 11/12 paquets à ~0,45 ms (le seul perdu est la résolution ARP). Témoins moteur : `arp_receive_request(0), send to …` (code amont) et `cni_icmp_echo_reply(0), echo reply to …` (notre patch). L'exigence IPMEDIA § 4 est tenue.",
+      "MESURÉ depuis une SVI du leaf, DANS le même domaine L2 que le port : 198.51.100.201 et .202 répondent, 11/12 paquets à ~0,45 ms (le seul perdu est la résolution ARP). Témoins moteur : `arp_receive_request(0), send to …` (code amont) et `cni_icmp_echo_reply(0), echo reply to …` (notre patch). L'exigence de ping du plant est tenue.",
       "SEUL `patch_icmp_echo` est nécessaire : MTL implémente ARP/IGMP/DHCP dans son plan de contrôle (design.md §5) mais PAS ICMP. `patch_cni_arp_icmp_flow` est RETIRÉ — prouvé inutile en A/B au même point d'observation : 0.99.0 (avec les règles rte_flow d'admission) et 0.97.0 (sans) répondent à l'identique. Le chemin natif fonctionne, RSS étant désactivé sur E810 le trafic non classé tombe sur la file 0 qui est la file CNI ; c'est pourquoi `mt_dev.c` saute volontairement la création de règle pour les SYS_QUEUE.",
       "LA LEÇON : nos deux ports vivent sur une ÎLE L2 — VLAN 1 du leaf, aucun trunk, 4 MAC en tout. 198.51.100.254 et .4 sont dans le même sous-réseau IP mais dans un autre domaine de diffusion. Aucune requête ARP venue du plan de contrôle n'a jamais atteint nos ports, et tout le diagnostic bâti dessus (« libmtl ne répond pas », « la NIC jette le broadcast », « ice n'applique pas le motif ») était faux. Quand un test réseau échoue, valider le POINT D'OBSERVATION avant de soupçonner le code.",
       "L'image 0.97.0 est fonctionnellement identique à cette 0.101.0 et tourne en production."

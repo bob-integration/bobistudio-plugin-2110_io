@@ -22,7 +22,10 @@
 
 # ---------------------------------------------------------------- étage builder : compiler libmxl
 FROM debian:trixie-slim AS mxl-builder
-ARG MXL_REF=v1.1.0
+# MXL_REF = a tag OR a commit (fetched by name, so both work). 2026-11-28: maintenance branch
+# release/v1.1 pinned on its commit of 2026-11-26, the same as bobi-compute and bobi-media (one
+# libmxl version on the bus). Switch to the v1.1.1 tag once published.
+ARG MXL_REF=a45b647db58b1a288a460c79a259a93def1a187c
 ENV DEBIAN_FRONTEND=noninteractive
 ENV VCPKG_ROOT=/opt/vcpkg
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -54,7 +57,10 @@ RUN LD_LIBRARY_PATH=/opt/libfabric/lib /opt/libfabric/bin/fi_info -l > /tmp/fi_p
 ENV PKG_CONFIG_PATH=/opt/libfabric/lib/pkgconfig
 RUN git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT" \
  && "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
-RUN git clone --depth 1 --branch "${MXL_REF}" https://github.com/dmf-mxl/mxl.git /src/mxl
+RUN git init -q /src/mxl \
+ && git -C /src/mxl remote add origin https://github.com/dmf-mxl/mxl.git \
+ && git -C /src/mxl fetch -q --depth 1 origin "${MXL_REF}" \
+ && git -C /src/mxl -c advice.detachedHead=false checkout -q FETCH_HEAD
 WORKDIR /src/mxl
 # Pinned instruction set, never the build machine's (2026-11-28, image registry: an image is built
 # ONCE and pulled by every node). MXL's CMake picked -march=native here: an image built on a recent CPU
@@ -115,11 +121,13 @@ RUN cmake -S . -B build-v3 -G Ninja \
 # ---------------------------------------------------------------- image finale : runtime MTL
 FROM debian:trixie
 
-# MTL_REF ÉPINGLÉ (chantier DPDK, 2026-07-06) : SHA de `main` au moment des builds verts
-# 0.36→0.38 (tag amont le plus proche : v26.01). Les patchs bobi.studio ci-dessous
-# (st40 AF-XDP, 2022-7 tx link drop) sont fail-fast contre CE SHA — toute montée de
-# version = décision explicite + re-validation des patchs. Ne PAS remettre `main`.
-ARG MTL_REF=32b1b4e937c834353536a9e84e04f2988754951a
+# MTL_REF ÉPINGLÉ sur la release v26.09 (commit du tag, 2026-09-30 ; montée décidée le 2026-11-11 —
+# l'épingle précédente, 32b1b4e9 du 2026-07-03, avait 256 commits de retard). Elle apporte DPDK 26.07
+# et corrige dans mt_ptp.c un t3 périmé sous file TX chargée, des horodatages RX dérivant sans borne
+# (ptp_delta) et une double application d'un résultat. Les patchs bobi.studio ci-dessous sont
+# fail-fast contre CE SHA — toute montée de version = décision explicite + re-validation des patchs
+# (banc PTP sur le vrai code : tools/bancs/banc_phc_servo/). Ne PAS remettre `main`.
+ARG MTL_REF=9762c314ed24bd628d3f808b95a94c3aa8525723
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PKG_CONFIG_PATH=/usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
 
@@ -166,7 +174,6 @@ RUN ln -sf /usr/include/x86_64-linux-gnu/asm /usr/include/asm
 #    track la durée de famine (hors fenêtre resetting) et déclenche st20_tx_queue_fatal_error /
 #    st_audio_queue_fatal_error (récupération EXISTANTE : purge rings + nouvelle queue + reset
 #    mempool + WAIT_FRAME) après 2 s de famine confirmée.
-COPY patch_st40_afxdp_port.py /tmp/patch_st40_afxdp_port.py
 COPY patch_afxdp_tx_link_drop.py /tmp/patch_afxdp_tx_link_drop.py
 COPY patch_rx_resetting_guard.py /tmp/patch_rx_resetting_guard.py
 COPY patch_tx_burst_rendezvous.py /tmp/patch_tx_burst_rendezvous.py
@@ -211,6 +218,17 @@ COPY patch_ptp_adjust_freq.py /tmp/patch_ptp_adjust_freq.py
 # Borne le servo phc2sys (CLOCK_REALTIME <- PHC) : plage du noyau, anti-windup, re-saut > 1 ms.
 # APRES patch_ptp_adjust_freq (meme fichier mt_ptp.c ; ancres = son etat de sortie).
 COPY patch_phc2sys_servo_bound.py /tmp/patch_phc2sys_servo_bound.py
+# Borne le servo du PHC (PHC <- GM), APRES patch_phc2sys_servo_bound : frequence +/-500 ppm et
+# anti-windup, re-acquisition au-dela de 1 ms, barriere a 100 us minimum et rejet effectif sur tous
+# les ports (dl360-1 11/11 : escalade a -576 s ; banc sur le vrai code, tools/bancs/banc_phc_servo).
+COPY patch_ptp_phc_servo_bound.py /tmp/patch_ptp_phc_servo_bound.py
+# Filtre de domaine PTP (env PTP_DOMAIN) + offset UTC suivi du maitre courant, APRES le precedent.
+# Etape 1 de docs/chantiers/BMCA_LIBMTL.md.
+COPY patch_ptp_domain_utc.py /tmp/patch_ptp_domain_utc.py
+# BMCA en ombre : choix du maitre calcule et publie, sans agir. Etape 2 du meme plan.
+COPY patch_ptp_bmca_shadow.py /tmp/patch_ptp_bmca_shadow.py
+# BMCA actif : maitre par port parmi les qualifies, un seul port ecrit l horloge. Etapes 3 et 4.
+COPY patch_ptp_bmca_active.py /tmp/patch_ptp_bmca_active.py
 # Patch bobi.studio DEV LINK WAIT : sur E810 100G DPDK le lien met ~60-90s à ré-entraîner autoneg+FEC
 # après passage sous vfio-pci ; dev_detect_link abandonnait à 90s (fail -5 → mtl_init fail → crash-loop
 # bruyant du wrapper). Bumpe MT_DEV_LINK_POLL_COUNT 300->400 (budget strict 90s->120s). Indépendant.
@@ -238,7 +256,6 @@ RUN mkdir -p /src/MTL && cd /src/MTL \
  && git init -q && git remote add origin https://github.com/OpenVisualCloud/Media-Transport-Library \
  && git fetch --depth 1 origin ${MTL_REF} \
  && git checkout -q FETCH_HEAD \
- && python3 /tmp/patch_st40_afxdp_port.py \
  && python3 /tmp/patch_afxdp_tx_link_drop.py \
  && python3 /tmp/patch_rx_resetting_guard.py \
  && python3 /tmp/patch_tx_burst_rendezvous.py \
@@ -255,6 +272,10 @@ RUN mkdir -p /src/MTL && cd /src/MTL \
  && python3 /tmp/patch_ptp_offset_getter.py \
  && python3 /tmp/patch_ptp_adjust_freq.py \
  && python3 /tmp/patch_phc2sys_servo_bound.py \
+ && python3 /tmp/patch_ptp_phc_servo_bound.py \
+ && python3 /tmp/patch_ptp_domain_utc.py \
+ && python3 /tmp/patch_ptp_bmca_shadow.py \
+ && python3 /tmp/patch_ptp_bmca_active.py \
  && python3 /tmp/patch_dev_link_wait.py \
  && python3 /tmp/patch_epoch_shift.py \
  && python3 /tmp/patch_ice_tm_move_retry.py \

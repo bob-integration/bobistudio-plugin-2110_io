@@ -36,7 +36,9 @@ for needle in ("struct mt_ptp_impl* ptp = mt_get_ptp(impl, port);",
                "stat_delta_max", "stat_delta_cnt",
                "stat_correct_delta_sum", "stat_correct_delta_cnt",
                "stat_path_delay_sum", "stat_path_delay_cnt",
-               "correct_delta /= 2;"):
+               "correct_delta /= 2;",
+               "  ptp->stat_path_delay_cnt++;\n",
+               "static void ptp_stat_clear(struct mt_ptp_impl* ptp) {\n  ptp->stat_delta_cnt = 0;"):
     if needle not in c:
         print("patch PTP offset getter : ERREUR — ancre '%s' introuvable" % needle)
         sys.exit(1)
@@ -55,9 +57,44 @@ if "bobi_last_correct_delta" not in h:
         "int64_t stat_correct_delta_sum;",
         "int64_t stat_correct_delta_sum;\n"
         "  int64_t bobi_last_correct_delta; /* bobi.studio: dernier correct_delta SIGNÉ (offset from master instantané, ns) */\n"
-        "  bool bobi_has_correct_delta;     /* bobi.studio: true dès la 1re mesure (garde-fou du getter) */",
+        "  bool bobi_has_correct_delta;     /* bobi.studio: true dès la 1re mesure (garde-fou du getter) */\n"
+        "  int64_t bobi_prev_delta_max;     /* bobi.studio: last COMPLETE stats window, for the getters */\n"
+        "  int64_t bobi_prev_path_delay;\n"
+        "  bool bobi_prev_delta_valid;\n"
+        "  bool bobi_prev_path_delay_valid;\n"
+        "  uint64_t bobi_last_exchange_ns;   /* bobi.studio: mt_get_tsc of the last accepted exchange, 0 = none */",
         1)
     open(FH, "w").write(h)
+
+# mt_ptp.c : keep the last COMPLETE window when the stats are cleared (every 10 s, cf.
+# ptp_print_port_stats). Measured 2026-11-11 on node 34: mtl_rx publishes every ~2.2 s, and a
+# publication falling right after the clear found both counters at 0 and published raw_delta_ns and
+# path_delay_ns as null — 67 isolated samples out of 15 701 in 24 h, each read by the orchestrator as
+# a FROZEN reference (no exchange), i.e. a false "clock unlocked" then "holdover". The getters now
+# fall back on the previous window while the current one has no sample yet. A window that ends with
+# no sample invalidates the fallback, so a reference that really stops still reads null within one
+# window (10 to 20 s); the frozen reference itself is detected by the exchange age below.
+c = c.replace(
+    "static void ptp_stat_clear(struct mt_ptp_impl* ptp) {\n  ptp->stat_delta_cnt = 0;",
+    "static void ptp_stat_clear(struct mt_ptp_impl* ptp) {\n"
+    "  /* bobi.studio: the window being cleared becomes the getters' fallback (patch_ptp_offset_getter) */\n"
+    "  ptp->bobi_prev_delta_valid = ptp->stat_delta_cnt > 0;\n"
+    "  if (ptp->bobi_prev_delta_valid) ptp->bobi_prev_delta_max = ptp->stat_delta_max;\n"
+    "  ptp->bobi_prev_path_delay_valid = ptp->stat_path_delay_cnt > 0;\n"
+    "  if (ptp->bobi_prev_path_delay_valid)\n"
+    "    ptp->bobi_prev_path_delay = ptp->stat_path_delay_sum / ptp->stat_path_delay_cnt;\n"
+    "  ptp->stat_delta_cnt = 0;",
+    1)
+
+# mt_ptp.c: time of the last ACCEPTED exchange (t1..t4 past the outlier filter), for
+# mt_bobi_ptp_exchange_age. The frozen reference of 2026-09-10 was inferred from null stats, which
+# can only be read by waiting (up to 20 s with the window fallback above, plus the orchestrator's
+# own confirmation). The age is a direct measurement: it grows from the first missing exchange.
+c = c.replace(
+    "  ptp->stat_path_delay_cnt++;\n",
+    "  ptp->stat_path_delay_cnt++;\n"
+    "  ptp->bobi_last_exchange_ns = mt_get_tsc(ptp->impl); /* bobi.studio: exchange age */\n",
+    1)
 
 # mt_ptp.c : capter la valeur signée là où correct_delta est calculé (juste après « correct_delta /= 2; »).
 c = c.replace(
@@ -90,7 +127,12 @@ c += """
  *                                de l'onglet PTP. TOUJOURS positif (délai de transit physique). */
 bool mt_bobi_ptp_offset(struct mtl_main_impl* impl, enum mtl_port port, int64_t* out_ns) {
   struct mt_ptp_impl* ptp = mt_get_ptp(impl, port);
-  if (!ptp || !ptp->active || ptp->stat_delta_cnt == 0) return false;
+  if (!ptp || !ptp->active) return false;
+  if (ptp->stat_delta_cnt == 0) { /* window just cleared: the last complete one, if any */
+    if (!ptp->bobi_prev_delta_valid) return false;
+    if (out_ns) *out_ns = ptp->bobi_prev_delta_max;
+    return true;
+  }
   if (out_ns) *out_ns = ptp->stat_delta_max;
   return true;
 }
@@ -102,8 +144,20 @@ bool mt_bobi_ptp_correct_offset(struct mtl_main_impl* impl, enum mtl_port port, 
 }
 bool mt_bobi_ptp_path_delay(struct mtl_main_impl* impl, enum mtl_port port, int64_t* out_ns) {
   struct mt_ptp_impl* ptp = mt_get_ptp(impl, port);
-  if (!ptp || !ptp->active || ptp->stat_path_delay_cnt == 0) return false;
+  if (!ptp || !ptp->active) return false;
+  if (ptp->stat_path_delay_cnt == 0) { /* window just cleared: the last complete one, if any */
+    if (!ptp->bobi_prev_path_delay_valid) return false;
+    if (out_ns) *out_ns = ptp->bobi_prev_path_delay;
+    return true;
+  }
   if (out_ns) *out_ns = ptp->stat_path_delay_sum / ptp->stat_path_delay_cnt;
+  return true;
+}
+/* Nanoseconds since the last accepted exchange; false before the first one (nothing to age). */
+bool mt_bobi_ptp_exchange_age(struct mtl_main_impl* impl, enum mtl_port port, uint64_t* out_ns) {
+  struct mt_ptp_impl* ptp = mt_get_ptp(impl, port);
+  if (!ptp || !ptp->active || !ptp->bobi_last_exchange_ns) return false;
+  if (out_ns) *out_ns = mt_get_tsc(impl) - ptp->bobi_last_exchange_ns;
   return true;
 }
 """ % MARK

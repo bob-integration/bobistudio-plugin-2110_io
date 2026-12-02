@@ -119,21 +119,13 @@ patch_file(
         (
             "  if (rte_atomic32_read(&mt_if(impl, mt_port_logic2phy(s->port_maps, s_port))->resetting)) {\n"
             "    s->last_burst_succ_time_tsc[s_port] = mt_get_tsc(impl);\n"
-            "    return nb_pkts;\n"
+            "    return 0;\n"
             "  }\n",
             "  if (rte_atomic32_read(&mt_if(impl, mt_port_logic2phy(s->port_maps, s_port))->resetting)) {\n"
             "    s->last_burst_succ_time_tsc[s_port] = mt_get_tsc(impl);\n"
-            "    /* bobi.studio: TX reset no-drop (0.50.0) — NE PLUS PRÉTENDRE AVOIR ÉMIS.\n"
-            "     * Retourner nb_pkts faisait « consommer » les mbufs par l'appelant\n"
-            "     * (video_burst_packet : `if (tx < bulk)` ne ré-empile rien quand tx == bulk ;\n"
-            "     * branche trs_inflight : `trs_inflight_num -= tx`) SANS jamais les libérer :\n"
-            "     * fuite nette de mbufs à chaque burst pendant toute la fenêtre de commit TM\n"
-            "     * (port stoppé) ⇒ mempool hdr vidé (-207) ET ref extbuf jamais rendue sur la\n"
-            "     * trame en vol (-203 permanent). C'était LA source des deux morts collatérales.\n"
-            "     * 0 = « rien émis, queue pleine » : sémantique déjà gérée par TOUS les appelants\n"
-            "     * (les paquets restent en trs_inflight / dans le ring et sont ré-émis au\n"
-            "     * redémarrage du port). Le repère de succès ci-dessus reste poussé pour que le\n"
-            "     * hang detector ne prenne pas la fenêtre de commit pour un wedge. */\n"
+            "    /* bobi.studio: TX reset no-drop — MTL v26.09 : le garde rend DÉJÀ 0 (« rien émis,\n"
+            "     * réessaie »), contrat natif de la fonction : plus de mensonge, donc plus de fuite.\n"
+            "     * Il ne reste ici que le COMPTAGE de l'épisode, pour la ligne de fin chiffrée. */\n"
             "    if (!s->bobi_reset_defer_first_tsc[s_port])\n"
             "      s->bobi_reset_defer_first_tsc[s_port] = mt_get_tsc(impl);\n"
             "    s->bobi_reset_defer_bursts[s_port]++;\n"
@@ -144,7 +136,7 @@ patch_file(
         (
             "  s->last_burst_succ_time_tsc[s_port] = mt_get_tsc(impl);\n"
             "  /* bobi.studio: TX builder famine recovery */ s->bobi_alloc_fail_first_tsc = 0;\n"
-            "  return tx;\n",
+            "}\n",
             "  s->last_burst_succ_time_tsc[s_port] = mt_get_tsc(impl);\n"
             "  /* bobi.studio: TX builder famine recovery */ s->bobi_alloc_fail_first_tsc = 0;\n"
             "  /* bobi.studio: TX reset no-drop — fin d'épisode : une ligne, chiffrée. */\n"
@@ -157,7 +149,7 @@ patch_file(
             "    s->bobi_reset_defer_bursts[s_port] = 0;\n"
             "    s->bobi_reset_defer_first_tsc[s_port] = 0;\n"
             "  }\n"
-            "  return tx;\n",
+            "}\n",
             "video_trs_burst: log de fin d'épisode",
         ),
     ],

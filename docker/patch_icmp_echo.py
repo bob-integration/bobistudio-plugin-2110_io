@@ -6,7 +6,7 @@
 #
 # RÉPOND AU PING (ICMP echo) SUR UN PORT MÉDIA EN KERNEL-BYPASS.
 #
-# ── Pourquoi (2026-08-22, prérequis d'intégration IPMEDIA) ─────────────────────────────────────
+# ── Why (2026-08-22, integration prerequisite of a ST 2110 plant) ──────────────────────────────
 # Mesuré sur dl360-1 : les deux ports E810 (0000:11:00.0/.1) sont liés à **vfio-pci**, donc
 # `ip -4 addr show` ne les voit PLUS — il n'y a pas de netdev, donc pas de pile IP noyau, donc
 # personne pour répondre au ping. Et libmtl ne comble pas le trou : elle répond à l'ARP
@@ -14,10 +14,9 @@
 # libmtl.so | grep -i icmp` → zéro occurrence). Un port DPDK est donc muet au ping, par
 # construction.
 #
-# Or l'exploitant d'un plant ST 2110 valide la connectivité de CHAQUE interface au ping depuis le
-# routeur d'accès : « il est essentiel que lorsqu'on se place sur un routeur, chaque interface de
-# l'équipement audiovisuel réponde à la commande Ping » (prérequis IPMEDIA Radio France, § 4). Sans
-# réponse, l'intégration est refusée — et c'est le test le plus facile du monde à exécuter.
+# Yet the operator of a ST 2110 plant checks the connectivity of EVERY interface with a ping from
+# the access router: each interface of a media device must answer it (integration prerequisites
+# of the plant). Without an answer the integration is refused — and no test is easier to run.
 #
 # Le repli « repasser en AF-XDP » (le netdev existe, le noyau répond) coûterait le gain de latence
 # du socle DPDK narrow. On répond donc nous-mêmes.

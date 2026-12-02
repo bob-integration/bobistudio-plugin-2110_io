@@ -99,17 +99,26 @@ if MARK in c:
 #     Le cast (uint64_t) explicite est EXACTEMENT la conversion implicite d'origine (return
 #     double → uint64_t) : shift nul ⇒ logique octet-identique. On caste AVANT d'ajouter le
 #     shift pour ne pas réintroduire la perte de précision double que nextafter contourne.
+# MTL v26.09 (2026-11-11) : l'amont calcule en long double (nextafterl) et plafonne à UINT64_MAX.
+#     On garde son calcul tel quel ; la conversion en uint64_t est celle qu'il faisait implicitement
+#     (shift nul ⇒ résultat identique), puis le shift s'ajoute sans pouvoir déborder.
 OLD_TAI = (
-    "  return nextafter(frame_count * pacing->frame_time, INFINITY);\n"
+    "  long double tai = nextafterl((long double)frame_count * pacing->frame_time, INFINITY);\n"
+    "  if (tai >= UINT64_MAX) return UINT64_MAX;\n"
+    "  return tai;\n"
     "}\n"
 )
 NEW_TAI = (
+    "  long double tai = nextafterl((long double)frame_count * pacing->frame_time, INFINITY);\n"
+    "  if (tai >= UINT64_MAX) return UINT64_MAX;\n"
     "  " + MARK + "\n"
     "  /* Grille d'epoch décalée de bobi_epoch_shift_ns. Émission = nominal + shift ;\n"
     "   * stamp = (nominal + shift) + delta avec delta = −shift ⇒ stamp = NOMINAL.\n"
-    "   * Cast avant l'addition : même conversion double→uint64_t que l'amont (0 = identique). */\n"
-    "  return (uint64_t)nextafter(frame_count * pacing->frame_time, INFINITY) +\n"
-    "         (uint64_t)pacing->bobi_epoch_shift_ns;\n"
+    "   * Conversion d'abord (la même que l'amont, implicite) : shift nul ⇒ identique. */\n"
+    "  uint64_t bobi_tai = (uint64_t)tai;\n"
+    "  uint64_t bobi_shift = (uint64_t)pacing->bobi_epoch_shift_ns;\n"
+    "  if (bobi_tai > UINT64_MAX - bobi_shift) return UINT64_MAX;\n"
+    "  return bobi_tai + bobi_shift;\n"
     "}\n"
 )
 if OLD_TAI not in c:

@@ -464,6 +464,9 @@ else:
     # hang detector burst) — sur une résurrection (bobi_zombie_retry) la queue est justement NULL
     # depuis l'échec précédent : sans ce fix, on bail-out immédiatement sans retenter
     # l'acquisition. Passage en bloc conditionnel (démonte SI présente, sinon rien à démonter).
+    # MTL v26.09 (2026-11-11) : l'amont a inséré DANS ce bloc sa propre correction (libérer les mbufs
+    # tenus par le logiciel avant de remplacer les pools, puis réarmer les repères de succès). Elle
+    # reste ici, à l'intérieur du bloc conditionnel : c'est une étape du DÉMONTAGE.
     OLD_VQ1 = (
         "  if (!s->queue[s_port]) {\n"
         "    err(\"%s(%d,%d), no queue\\n\", __func__, s_port, idx);\n"
@@ -475,6 +478,12 @@ else:
         "  for (uint8_t i = 0; i < s->ops.num_port; i++) {\n"
         "    if (s->ring[i]) mt_ring_dequeue_clean(s->ring[i]);\n"
         "  }\n"
+        "  /* Payload pools are shared by redundant ports, so release all software-held\n"
+        "   * mbufs before replacing them. */\n"
+        "  st_tx_video_transmitter_state_cleanup(s);\n"
+        "  uint64_t recovery_tsc = mt_get_tsc(impl);\n"
+        "  for (uint8_t i = 0; i < s->ops.num_port; i++)\n"
+        "    s->last_burst_succ_time_tsc[i] = recovery_tsc;\n"
         "  /* clean the queue done mbuf */\n"
         "  mt_txq_done_cleanup(s->queue[s_port]);\n"
         "\n"
@@ -493,6 +502,12 @@ else:
         "    for (uint8_t i = 0; i < s->ops.num_port; i++) {\n"
         "      if (s->ring[i]) mt_ring_dequeue_clean(s->ring[i]);\n"
         "    }\n"
+        "    /* Payload pools are shared by redundant ports, so release all software-held\n"
+        "     * mbufs before replacing them. (amont v26.09) */\n"
+        "    st_tx_video_transmitter_state_cleanup(s);\n"
+        "    uint64_t recovery_tsc = mt_get_tsc(impl);\n"
+        "    for (uint8_t i = 0; i < s->ops.num_port; i++)\n"
+        "      s->last_burst_succ_time_tsc[i] = recovery_tsc;\n"
         "    /* clean the queue done mbuf */\n"
         "    mt_txq_done_cleanup(s->queue[s_port]);\n"
         "\n"
@@ -623,15 +638,17 @@ t = open(FT).read()
 if MARK in t:
     print("patch TX builder famine recovery : déjà appliqué (%s)" % FT)
 else:
+    # MTL v26.09 : tout succès de burst passe par video_trs_burst_succ() — meilleur point que l'ancien
+    # (un seul site, tous les chemins d'émission couverts).
     OLD_VT = (
+        "  s->stat_pkts_burst += tx;\n"
         "  s->last_burst_succ_time_tsc[s_port] = mt_get_tsc(impl);\n"
-        "  return tx;\n"
         "}\n"
     )
     NEW_VT = (
+        "  s->stat_pkts_burst += tx;\n"
         "  s->last_burst_succ_time_tsc[s_port] = mt_get_tsc(impl);\n"
         "  " + MARK + " s->bobi_alloc_fail_first_tsc = 0;\n"
-        "  return tx;\n"
         "}\n"
     )
     if OLD_VT not in t:

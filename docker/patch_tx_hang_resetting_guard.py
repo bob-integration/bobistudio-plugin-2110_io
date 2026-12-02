@@ -28,6 +28,11 @@
 # mort, ring XSK plein hors reset) reste INTACT — il ne fautait que sur le reset transitoire.
 # Complémentaire de patch_rx_resetting_guard (segfault) et patch_tm_hierarchy (mur des 8).
 #
+# MTL v26.09 (2026-11-11) : `video_trs_burst_fail` a perdu son paramètre `nb_pkts` et ne lance plus la
+# reprise de file sur place — elle pose `tx_queue_recovery_pending`, traitée plus tard (correctif amont
+# « Stop TX recovery before session teardown »). Le problème demeure : une fenêtre de recommit > 1 s
+# marquerait quand même la file en reprise. Garde RÉANCRÉE sur la nouvelle forme, partie audio inchangée.
+#
 # Idempotent + fail-fast : ancre introuvable (source MTL changée) ⇒ échec du build.
 import sys
 
@@ -43,23 +48,25 @@ else:
     OLD_V = (
         "static uint16_t video_trs_burst_fail(struct mtl_main_impl* impl,\n"
         "                                     struct st_tx_video_session_impl* s,\n"
-        "                                     enum mtl_session_port s_port, uint16_t nb_pkts) {\n"
+        "                                     enum mtl_session_port s_port) {\n"
         "  uint64_t cur_tsc = mt_get_tsc(impl);\n"
     )
     NEW_V = (
         "static uint16_t video_trs_burst_fail(struct mtl_main_impl* impl,\n"
         "                                     struct st_tx_video_session_impl* s,\n"
-        "                                     enum mtl_session_port s_port, uint16_t nb_pkts) {\n"
+        "                                     enum mtl_session_port s_port) {\n"
         "  " + MARK + "\n"
         "  /* Port temporairement stoppé (dev_started=0) pendant rte_tm_hierarchy_commit — l'attache\n"
         "   * d'un shaper RL par une AUTRE session sender fige tout le port. mt_txq_burst renvoie 0\n"
         "   * (garde resetting) → on arrive ici, mais ce n'est PAS un hang de cette session : ne pas\n"
         "   * déclencher st20_tx_queue_fatal_error. On repousse le repère de succès pour que la\n"
         "   * fenêtre de commit ne s'accumule pas contre tx_hang_detect_time_thresh ; l'émission\n"
-        "   * reprend seule à la fin du commit. Le vrai détecteur de wedge reste actif hors reset. */\n"
+        "   * reprend seule à la fin du commit. Le vrai détecteur de wedge reste actif hors reset.\n"
+        "   * MTL v26.09 : la reprise n'est plus déclenchée ici mais DIFFÉRÉE (tx_queue_recovery_pending),\n"
+        "   * et la fonction ne « saute » plus les paquets (retour toujours 0) : on garde ce contrat. */\n"
         "  if (rte_atomic32_read(&mt_if(impl, mt_port_logic2phy(s->port_maps, s_port))->resetting)) {\n"
         "    s->last_burst_succ_time_tsc[s_port] = mt_get_tsc(impl);\n"
-        "    return nb_pkts;\n"
+        "    return 0;\n"
         "  }\n"
         "  uint64_t cur_tsc = mt_get_tsc(impl);\n"
     )

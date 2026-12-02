@@ -14,7 +14,7 @@
   "split_io": true,
   "deploy_order": 0,
   "auto_provision": true,
-  "version": "0.108.2",
+  "version": "0.108.9",
   "requires": {"core_min": "0.9.8"},
   "adapts_input": true,
   "aggregate_fps": false,

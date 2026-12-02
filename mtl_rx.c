@@ -243,9 +243,18 @@ extern bool mt_bobi_ptp_gm(void* impl, int port, unsigned char* out_id8, int* ou
  * afficher) et mean path delay (~168 ns, le champ qui manquait). true SSI mesuré. */
 extern bool mt_bobi_ptp_offset(void* impl, int port, long long* out_ns);
 extern bool mt_bobi_ptp_path_delay(void* impl, int port, long long* out_ns);
+/* bobi.studio: ns since the last accepted Sync/Delay exchange (patch_ptp_offset_getter); false
+ * before the first one. The orchestrator's frozen-reference alarm reads it. */
+extern bool mt_bobi_ptp_exchange_age(void* impl, int port, unsigned long long* out_ns);
 /* Dernier delta PHC<->GM SIGNE : « offset from master » une fois le PHC asservi en frequence
  * (cf. patch_ptp_adjust_freq). L'offset corrige en LOGICIEL n'a plus d'objet dans ce regime. */
 extern bool mt_bobi_ptp_last_delta(void* impl, int port, long long* out_ns);
+/* bobi.studio: BMCA shadow (patch_ptp_bmca_shadow) — the master an IEEE 1588 BMCA would choose,
+ * as a JSON object; computed only, libmtl still follows its first master. */
+extern int mt_bobi_ptp_bmca_json(void* impl, char* buf, int len);
+/* bobi.studio: port whose measurements describe the shared clock (patch_ptp_bmca_active): the
+ * writer in active BMCA mode, 0 otherwise. */
+extern int mt_bobi_ptp_clock_port(void* impl);
 static int g_engine_ptp = 0;             /* 1 = ENGINE_PTP=libmtl actif (PTP interne sur port DPDK) */
 
 static uint64_t now_ns(void) {
@@ -774,6 +783,10 @@ struct sess {
                                 * publié avant remplissage, et on vient d'éviter une sortie muette
                                 * définitive. Doit rester à 0 depuis 0.82.0 (publication après la
                                 * 1ʳᵉ bande) ; s'il grimpe, une autre fenêtre reste ouverte. */
+  uint64_t sl_src_short;       /* TX: source frames NOT packed because smaller than the session
+                                * geometry needs (sl_grain_fits). Each one used to read past the
+                                * end of the grain: segfault in libmtl's planar → RFC 4175 packer
+                                * (dl-360-1, 26/11 and 29/11, on a source that changed format). */
   uint8_t* sl_scratch;         /* TX source 8-bit : bande planar10 up-shiftée avant pack SIMD */
   /* VENTILATION DU TOUR DE WORKER (ajouté le 2026-08-09). Une itération de video_tx_slice_thread
    * coûte : attente d'un slot libre (déjà mesurée par slot_wait_*) + ATTENTE DU GRAIN source +
@@ -1864,6 +1877,10 @@ static int reader_field(struct target* t, int field, int tff, mxlGrainInfo* gi, 
   return -1;
 }
 
+/* Framebuffers of a st20p TX session (interlaced and whole-frame outputs): each one is a field or
+ * frame of latency, see the session setup. */
+#define ST20P_TX_FB_CNT 3
+
 /* ═══ VIDÉO TX (flux MXL → wire, st20p_tx) ═════════════════════════════════════ */
 
 /* Feeder TX : lit le DERNIER grain du flux MXL d'entrée câblé et l'émet. Up-shift 8→10 si le
@@ -2230,6 +2247,14 @@ static int tx_sl_lines_ready(void* priv, uint16_t frame_idx, struct st20_tx_slic
   return 0;
 }
 
+/* Does a planar 4:2:2 grain of `size` bytes hold a full W x H frame for sl_pack_band? It reads
+ * 2·W·H bytes from an 8-bit grain and 4·W·H from a 16-bit one, and trusts both. A source whose
+ * format no longer matches the session (interlaced field, other resolution) is SMALLER: packing
+ * it read past the end of the grain and crashed the whole engine. */
+static int sl_grain_fits(int W, int H, size_t size, int src8) {
+  return size >= (size_t)(src8 ? 2 : 4) * (size_t)W * (size_t)H;
+}
+
 /* Packe la bande [l0, l0+nl) du grain planar source vers RFC4175 BE10 dans le framebuffer.
  * Source 8-bit : up-shift 8→10 de la bande dans sl_scratch (alloué paresseusement) puis SIMD. */
 static void sl_pack_band(struct sess* s, const uint8_t* pay, int src8,
@@ -2544,6 +2569,11 @@ static void* video_tx_slice_thread(void* arg) {
       if (s->sl_fb[idx].sf_stamp != t->sf_gen) {
         /* Profondeur SOURCE déduite de la TAILLE, comme pour un grain MXL (flux auto-descriptif). */
         int src8 = (t->sf_size == (size_t)2 * (size_t)W * (size_t)H);
+        if (!sl_grain_fits(W, H, t->sf_size, src8)) {   /* still frame too small: never pack it */
+          s->sl_src_short++;
+          sl_publish_repeat_or_witness(s, t, idx, fb, 0, now_lf);
+          continue;
+        }
         sl_pack_band(s, t->sf_buf, src8, 0, (uint32_t)H, fb);
         s->sl_fb[idx].sf_stamp = t->sf_gen;
         sl_note_fresh_pack(s, idx);           /* image RÉELLE (ardoise) : éligible au repli répétition */
@@ -2660,6 +2690,12 @@ static void* video_tx_slice_thread(void* arg) {
       uint32_t slh_r = (uint32_t)H / total_r; if (!slh_r) { slh_r = (uint32_t)H; total_r = 1; }
       size_t _gsr = (size_t)gi.grainSize;
       int src8_r = (_gsr > 0 && _gsr == (size_t)2 * (size_t)W * (size_t)H);
+      if (!sl_grain_fits(W, H, _gsr, src8_r)) {   /* source format != session: never pack it */
+        s->sl_src_short++;
+        tx_reopen_if_stale(t, rt.headIndex, tnow);
+        sl_publish_repeat_or_witness(s, t, idx, fb, morte, now_lf);
+        continue;
+      }
       /* Même règle qu'au chemin nominal : PRÊT seulement quand il y a de quoi émettre (cf. la
        * note détaillée plus bas). Publier à zéro ligne coûtait ici aussi PIT et erreurs de séquence. */
       s->sl_fb[idx].lines_ready = 0;
@@ -2688,6 +2724,15 @@ static void* video_tx_slice_thread(void* arg) {
       fprintf(stderr, "mtl_rx[video TX SLICE dbg] shm=%s grainSize=%zu totalSlices=%u slice_h=%u src8=%d\n",
               t->shm_path, _gs, (unsigned)total, (unsigned)slice_h, src8);
       t->dbg_depth_logged = 1;
+    }
+    if (!sl_grain_fits(W, H, _gs, src8)) {
+      /* The source no longer matches the session geometry (it changed format while the session
+       * kept the old one). Repeat the last good frame and wait for the session to be rebuilt. */
+      if (!s->sl_src_short++)
+        fprintf(stderr, "mtl_rx[video TX SLICE] shm=%s grainSize=%zu too small for %dx%d, "
+                "frame not packed (repeat/witness)\n", t->shm_path, _gs, W, H);
+      sl_publish_repeat_or_witness(s, t, idx, fb, morte, now_lf);
+      continue;
     }
     /* ★ PUBLIER SEULEMENT QUAND IL Y A DE QUOI ÉMETTRE (banc 2026-07-29).
      * On posait `stat = 1` AVANT la boucle de remplissage, donc avec lines_ready = 0. La lib peut
@@ -2933,12 +2978,13 @@ static int setup_video_tx(struct sess* s) {
    * production aujourd'hui (les TX vidéo tournent en mode tranche) — mais il portait la même
    * constante, et rien ne justifiait qu'elle soit plus petite. Plancher 4 (au cas où le sig
    * enverrait moins), plafond ST20_FB_MAX_COUNT = 8, seule contrainte énoncée par le SDK. */
-  {
-    uint16_t _r = (uint16_t)s->ring;
-    if (_r < 4) _r = 4;
-    if (_r > 8) _r = 8;                            /* ST20_FB_MAX_COUNT */
-    ops.framebuff_cnt = _r;
-  }
+  /* 2026-12-02: the ring setting is NOT used here any more. This path fills a framebuffer as soon
+   * as libmtl hands one back (BLOCK_GET) and libmtl sends them in FIFO order, so every buffer is
+   * a field (or frame) of DELAY, not of safety: with 8 buffers a 1080i50 output sent its content
+   * 200 ms late (10 fields, measured on dl-360-1 through a loopback, stable over 6001 fields).
+   * 3 = one on the wire, one ready, one being filled; filling takes 1-2 ms of a 20 ms field.
+   * libmtl accepts 2..ST20_FB_MAX_COUNT. */
+  ops.framebuff_cnt = ST20P_TX_FB_CNT;
   ops.flags = ST20P_TX_FLAG_BLOCK_GET;             /* get_frame bloque → pacing à fps */
   /* CLASSE 2110-21 PAR SESSION (#26) : cible VRX (narrow/NL/wide) selon le profil de la NIC de
    * sortie (node_interfaces.output_profile → ports[].profile). NARROW par défaut (memset l'a déjà
@@ -3698,6 +3744,7 @@ static void write_stats(struct sess* reg, uint64_t last[][MAX_TG], uint64_t last
         snprintf(livebuf, sizeof(livebuf),
                  ", \"source_live\": %s, \"holding\": %s, \"hold_ok\": %s"
                  ", \"srv\": {\"fresh\": %llu, \"hold\": %llu, \"busy\": %llu}%s, \"hold_empty_kept\": %llu"
+                 ", \"src_short\": %llu"
                  ", \"slot_wait_ms\": %.1f, \"slot_wait_n\": %llu"
                  ", \"advance\": %d, \"adv_wait_ms\": %.1f, \"adv_wait_n\": %llu"
                  ", \"publish_lead_us\": %d, \"serve_newest\": %d, \"skipped\": %llu"
@@ -3712,6 +3759,7 @@ static void write_stats(struct sess* reg, uint64_t last[][MAX_TG], uint64_t last
                  (unsigned long long)s->srv_fresh, (unsigned long long)s->srv_hold,
                  (unsigned long long)s->srv_busy, ringbuf,
                  (unsigned long long)s->sl_hold_empty_kept,
+                 (unsigned long long)s->sl_src_short,
                  /* Temps passé bloqué à attendre un slot d'anneau pendant la fenêtre de stats.
                   * Rapporté à la durée de la fenêtre, ça donne directement la part du temps où le
                   * worker est étranglé par l'aval plutôt que par sa source. */
@@ -3832,11 +3880,14 @@ static void write_port_stats(mtl_handle st) {
   if (g_engine_ptp) {
     unsigned char gm[8]; int dom = 0, utc = 0;
     long long raw = 0, pd = 0;
-    int have_gm   = mt_bobi_ptp_gm(st, 0, gm, &dom, &utc) ? 1 : 0;
-    int have_raw  = mt_bobi_ptp_offset(st, 0, &raw) ? 1 : 0;         /* delta brut (diag, pilote locked) */
+    /* The port that writes the clock, not always port 0: with BMCA active and the red leg down,
+     * port 0's values stay frozen at their last sample while blue disciplines the clock. */
+    int cp = mt_bobi_ptp_clock_port(st);
+    int have_gm   = mt_bobi_ptp_gm(st, cp, gm, &dom, &utc) ? 1 : 0;
+    int have_raw  = mt_bobi_ptp_offset(st, cp, &raw) ? 1 : 0;         /* delta brut (diag, pilote locked) */
     long long lastd = 0;
-    int have_last = mt_bobi_ptp_last_delta(st, 0, &lastd) ? 1 : 0;   /* offset from master, signe */
-    int have_pd   = mt_bobi_ptp_path_delay(st, 0, &pd) ? 1 : 0;      /* mean path delay */
+    int have_last = mt_bobi_ptp_last_delta(st, cp, &lastd) ? 1 : 0;   /* offset from master, signe */
+    int have_pd   = mt_bobi_ptp_path_delay(st, cp, &pd) ? 1 : 0;      /* mean path delay */
     /* DEUX niveaux, et ils répondent à deux questions différentes :
      *  · locked = lock servo STRICT (delta brut < 100 ns en continu) = « le servo est CONVERGÉ ».
      *    ⚠ Il ne se déclenchait jamais tant que l'asservissement en FRÉQUENCE du PHC n'était pas
@@ -3846,7 +3897,7 @@ static void write_port_stats(mtl_handle st) {
      *    C'est une question de DISPONIBILITÉ, pas de qualité — d'où son rôle de critère d'alarme :
      *    au démarrage le servo met une minute ou deux à converger, et alarmer sur `locked`
      *    crierait à chaque déploiement. */
-    int locked = (have_gm && mt_bobi_ptp_stable(st, 0)) ? 1 : 0;
+    int locked = (have_gm && mt_bobi_ptp_stable(st, cp)) ? 1 : 0;
     int synced = (have_gm && have_last) ? 1 : 0;
     fprintf(f, ", \"ptp\": {\"engine\": true, \"locked\": %s, \"synced\": %s, \"domain\": %d, \"utc_offset\": %d",
             locked ? "true" : "false", synced ? "true" : "false", dom, utc);
@@ -3867,6 +3918,23 @@ static void write_port_stats(mtl_handle st) {
     else           fprintf(f, ", \"raw_delta_ns\": null");
     if (have_pd)   fprintf(f, ", \"path_delay_ns\": %lld", pd);
     else           fprintf(f, ", \"path_delay_ns\": null");
+    {
+      unsigned long long age = 0;
+      if (mt_bobi_ptp_exchange_age(st, cp, &age)) fprintf(f, ", \"exchange_age_s\": %.2f", age / 1e9);
+      else                                        fprintf(f, ", \"exchange_age_s\": null");
+    }
+    /* BMCA shadow: published as is (step 2 of docs/chantiers/BMCA_LIBMTL.md); absent if the
+     * buffer is too small, never a truncated object. */
+    {
+      char bm[8192];
+      if (mt_bobi_ptp_bmca_json(st, bm, sizeof(bm)) > 0) fprintf(f, ", \"bmca_shadow\": %s", bm);
+    }
+    /* Interface of each libmtl port, in port order: the BMCA speaks in port indexes, the
+     * orchestrator in legs (red/blue), and only this process knows the mapping. */
+    fprintf(f, ", \"port_ifaces\": [");
+    for (int k = 0; k < g_nports; k++)
+      fprintf(f, "%s\"%s\"", k ? ", " : "", g_ports[k].iface[0] ? g_ports[k].iface : g_ports[k].portname);
+    fprintf(f, "]");
     if (have_gm)
       fprintf(f, ", \"gm_identity\": \"%02X-%02X-%02X-%02X-%02X-%02X-%02X-%02X\"}",
               gm[0], gm[1], gm[2], gm[3], gm[4], gm[5], gm[6], gm[7]);
@@ -3974,12 +4042,11 @@ int main(int argc, char** argv) {
         snprintf(p.port[idx], MTL_PORT_MAX_LEN, "%s", g_ports[idx].portname);
         const char* psip = jstr(pj,"sip","");
         if (psip[0]) inet_pton(AF_INET, psip, p.sip_addr[idx]);
-        /* MASQUE + PASSERELLE PAR PORT (2026-08-22). Un port bindé vfio-pci n'a plus de netdev
-         * kernel : c'est libmtl qui porte TOUTE la couche 3, et jusqu'ici on ne lui donnait que
-         * l'adresse. Sans masque elle ne sait pas ce qui est sur le lien, sans passerelle elle ne
-         * peut joindre aucun unicast hors sous-réseau. Un plant ST 2110 micro-segmenté en /30 avec
-         * une passerelle PAR fabric (A/B) — le cas Radio France IPMEDIA — l'exige. Optionnels :
-         * absents → comportement strictement inchangé. */
+        /* NETMASK + GATEWAY PER PORT (2026-08-22). A port bound to vfio-pci has no kernel netdev
+         * any more: libmtl carries the WHOLE layer 3, and it was only given the address. Without
+         * a netmask it cannot tell what is on the link, without a gateway it cannot reach any
+         * unicast outside the subnet. A ST 2110 plant micro-segmented in /30 with one gateway
+         * PER fabric (A/B) requires both. Optional: absent → behaviour strictly unchanged. */
         const char* pmask = jstr(pj,"netmask","");
         if (pmask[0]) inet_pton(AF_INET, pmask, p.netmask[idx]);
         const char* pgw = jstr(pj,"gateway","");
@@ -4100,12 +4167,37 @@ int main(int argc, char** argv) {
       int _on = _cds ? atoi(_cds) : _has_dpdk;
       if (_on) { p.flags |= MTL_FLAG_DEDICATED_SYS_LCORE;
                  fprintf(stderr, "mtl_rx: lcore DÉDIÉ au CNI (scheduler système inéligible aux RX vidéo)\n"); } }
+    /* bobi.studio: scheduler sleep (trial lever, OFF by default — 2026-11-28). By default every
+     * libmtl scheduler busy-polls its lcore: 100 % whatever the load, so neither its margin nor
+     * the real cost of a flow can be read. MTL_FLAG_TASKLET_SLEEP (public flag) lets a scheduler
+     * sleep when all its tasklets report done; the sleep is the shortest one advised by its
+     * tasklets (a video session advises 128 packet intervals, i.e. ~0.6 ms in 1080p50), capped at
+     * 1 ms, and below 200 us it only yields. The wake-up comes from an EAL alarm, so its lateness
+     * is the kernel's: meant to be tried on a PREEMPT_RT node. SCH_TASKLET_SLEEP=1 enables it. */
+    int _sch_sleep = 0;
+    { const char* _ts = getenv("SCH_TASKLET_SLEEP");
+      if (_ts && atoi(_ts) > 0) { _sch_sleep = 1; p.flags |= MTL_FLAG_TASKLET_SLEEP;
+                                  fprintf(stderr, "mtl_rx: scheduler sleep enabled (SCH_TASKLET_SLEEP)\n"); } }
     p.log_level = mtl_log_level_env();          /* Réglages → MXL (défaut warning = logs lisibles) */
     p.dump_period_s = mtl_dump_period_env();    /* 0 = défaut lib ; grande valeur = dump neutralisé */
     p.lcores = lcores[0] ? lcores : NULL;
 
     mtl_handle st = mtl_init(&p);
     if (!st) { fprintf(stderr, "mtl_rx: mtl_init fail\n"); return 1; }
+    /* The system scheduler stays busy-polling: it is the first one libmtl allocates (index 0) and
+     * it carries the PTP tasklet. Asleep, it measured its PTP exchanges late — 2026-11-28,
+     * dl-360-1 under RT, 10 min: worst |offset| 11 us instead of 101 ns, 7 samples out of 60
+     * above 500 ns, with no packet lost. SCH_SYS_SLEEP=1 lets it sleep again (trial only). */
+    { const char* _ss = getenv("SCH_SYS_SLEEP");
+      if (_sch_sleep && !(_ss && atoi(_ss) > 0)) {
+        int _r = mtl_sch_enable_sleep(st, 0, false);
+        fprintf(stderr, "mtl_rx: system scheduler kept busy-polling (rc=%d)\n", _r); } }
+    /* SCH_SLEEP_US forces one sleep length on every scheduler instead of the advised one (libmtl
+     * calls it a debug knob): the second axis of the trial above. */
+    { const char* _su = getenv("SCH_SLEEP_US");
+      if (_sch_sleep && _su && atoi(_su) > 0) {
+        int _r = mtl_sch_set_sleep_us(st, (uint64_t)atoi(_su));
+        fprintf(stderr, "mtl_rx: scheduler sleep forced to %d us (rc=%d)\n", atoi(_su), _r); } }
     fprintf(stderr, "mtl_rx: daemon up (%d port(s), rx_q[0]=%u tx_q[0]=%u) — réconciliation à chaud\n",
             g_nports, p.rx_queues_cnt[0], p.tx_queues_cnt[0]);
 
@@ -4161,7 +4253,7 @@ int main(int argc, char** argv) {
         uint64_t wnow = mono_ns();
         /* bobi.studio: PTP interne pas (encore/plus) synchrone → aucune frame TX ne PEUT sortir
          * (train de pacing en attente) : suspendre le backstop, ce n'est pas un wedge de queue. */
-        int ptp_gate = g_engine_ptp && !mt_bobi_ptp_stable(st, 0);
+        int ptp_gate = g_engine_ptp && !mt_bobi_ptp_stable(st, mt_bobi_ptp_clock_port(st));
         for (int i = 0; i < MAX_SESS; i++) {
           struct sess* s2 = &reg[i];
           if (!s2->used || s2->role != ROLE_TX || !s2->started || !s2->tg[0].alive_ns) continue;
