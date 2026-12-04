@@ -237,6 +237,10 @@ COPY patch_dev_link_wait.py /tmp/patch_dev_link_wait.py
 # fenêtre d'émission de la session est décalée de −delta APRÈS l'epoch nominal, le timestamp RTP
 # restant sur l'epoch NOMINAL (TROFF ST 2110-21, FPT ≈ shift côté récepteur). Delta ≥ 0 inchangé.
 COPY patch_epoch_shift.py /tmp/patch_epoch_shift.py
+# Re-join multicast groups once the link is back after a TM commit (port restart) -- cf. the patch header.
+COPY patch_mcast_restore_after_commit.py /tmp/patch_mcast_restore_after_commit.py
+# Keep the E810 link up across the port stop of a TM commit (ice devarg) -- cf. the patch header.
+COPY patch_ice_link_up_on_close.py /tmp/patch_ice_link_up_on_close.py
 # Patch bobi.studio ICE TM MOVE RETRY (0.46.0, fix RACINE des sessions TX mortes en cold-batch,
 # cf. patch_tm_hierarchy.py + patch_tx_burst_rendezvous.py) : ce patch cible le driver DPDK ice
 # (ice_tm.c), PAS libmtl — il dépose un .patch dans patches/dpdk/<ver>/ du clone MTL, appliqué
@@ -251,6 +255,8 @@ COPY patch_epoch_shift.py /tmp/patch_epoch_shift.py
 # en vie) au lieu de tuer le port — auto-guérison au commit suivant. DOIT s'appliquer avant
 # build_dpdk.sh (dépose le .patch dans le clone, pas de modif du dossier patches/dpdk en place).
 COPY patch_ice_tm_move_retry.py /tmp/patch_ice_tm_move_retry.py
+# DPDK ice: leave an already-up link alone on port start (no 7 s renegotiation per TM commit).
+COPY patch_ice_keep_link_up.py /tmp/patch_ice_keep_link_up.py
 # MTL_REF est un SHA (pas une branche) → clone + fetch ciblé (GitHub sert les SHA joignables).
 RUN mkdir -p /src/MTL && cd /src/MTL \
  && git init -q && git remote add origin https://github.com/OpenVisualCloud/Media-Transport-Library \
@@ -278,7 +284,10 @@ RUN mkdir -p /src/MTL && cd /src/MTL \
  && python3 /tmp/patch_ptp_bmca_active.py \
  && python3 /tmp/patch_dev_link_wait.py \
  && python3 /tmp/patch_epoch_shift.py \
+ && python3 /tmp/patch_mcast_restore_after_commit.py \
+ && python3 /tmp/patch_ice_link_up_on_close.py \
  && python3 /tmp/patch_ice_tm_move_retry.py \
+ && python3 /tmp/patch_ice_keep_link_up.py \
  && sed -i 's|^\([[:space:]]*\)meson build |\1meson build -Dcpu_instruction_set=x86-64-v2 |' script/build_dpdk.sh \
  && grep -q 'meson build -Dcpu_instruction_set=x86-64-v2 ' script/build_dpdk.sh \
  && MTL_PREFIX_ARGS="-Dtests=false" ./script/build_dpdk.sh -f \

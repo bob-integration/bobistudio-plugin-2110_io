@@ -1,7 +1,13 @@
 {
-  "version": "0.108.9",
-  "date": "2026-12-02",
+  "version": "0.108.10",
+  "date": "2026-12-04",
   "changes": {
+    "Changer le format d'une sortie ne coupe plus les entrées du port (0.108.10)": [
+      "★ Sur E810, changer le format d'une sortie coupait toutes les entrées du même port pendant 15 à 18 s (mesuré sur dl-360-1 le 03/12). Le nouveau débit passe par un commit de la hiérarchie TM, qui arrête et relance le port. Trois causes, trois corrections : le lien était renégocié à chaque relance (~7 s), le switch oubliait les abonnements multicast du port, et personne ne les lui redisait. Mesuré après correction : 0 paquet perdu, au plus une image.",
+      "DPDK ice : un lien déjà monté n'est plus renégocié au démarrage du port (patch_ice_keep_link_up), et il reste monté à l'arrêt (link_state_on_close=up, posé pour les seuls ports E810).",
+      "libmtl : après chaque commit, les filtres multicast et les adhésions IGMP sont rejoués dès le retour du lien, puis 1, 2, 4 et 8 s plus tard (mt_mcast_restore, qui existait sans être appelé). Une ligne warn par commit.",
+      "Côté réseau : les ports du switch vers le nœud sont passés en spanning-tree edge (configuration du switch, hors de ce dépôt)."
+    ],
     "Corrections du moteur sur E810 (0.108.9)": [
       "★ Le moteur ne plante plus quand la source d'une sortie change de format : une image source plus petite que la sortie (champ entrelacé lu par une sortie progressive, autre résolution) était convertie quand même, et la lecture dépassait la fin de l'image (cinq plantages relevés sur dl-360-1 les 26/11 et 29/11). L'image est maintenant refusée, la sortie répète la dernière bonne image ; compteur src_short sur :8080.",
       "★ Une sortie entrelacée (ou en image entière) émettait son contenu avec 200 ms de retard en 1080i50 : la file d'émission de libmtl avait 8 tampons, remplis dès leur retour et envoyés dans l'ordre, soit un champ de retard par tampon. Elle en a maintenant 3.",
