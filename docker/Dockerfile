@@ -257,6 +257,11 @@ COPY patch_ice_link_up_on_close.py /tmp/patch_ice_link_up_on_close.py
 COPY patch_ice_tm_move_retry.py /tmp/patch_ice_tm_move_retry.py
 # DPDK ice: leave an already-up link alone on port start (no 7 s renegotiation per TM commit).
 COPY patch_ice_keep_link_up.py /tmp/patch_ice_keep_link_up.py
+# One process-wide lock around every PHC access + PHC timer skew witness (dl-360-1 76 ms, 04/12).
+# LAST of the libmtl patches: its anchors are the state left by the PTP patches above.
+COPY patch_ptp_phc_lock.py /tmp/patch_ptp_phc_lock.py
+# 2110-21 probe of an RX session uses the TROFF of the source SDP (setters called by mtl_rx).
+COPY patch_rx_tp_troff.py /tmp/patch_rx_tp_troff.py
 # MTL_REF est un SHA (pas une branche) → clone + fetch ciblé (GitHub sert les SHA joignables).
 RUN mkdir -p /src/MTL && cd /src/MTL \
  && git init -q && git remote add origin https://github.com/OpenVisualCloud/Media-Transport-Library \
@@ -288,6 +293,8 @@ RUN mkdir -p /src/MTL && cd /src/MTL \
  && python3 /tmp/patch_ice_link_up_on_close.py \
  && python3 /tmp/patch_ice_tm_move_retry.py \
  && python3 /tmp/patch_ice_keep_link_up.py \
+ && python3 /tmp/patch_ptp_phc_lock.py \
+ && python3 /tmp/patch_rx_tp_troff.py \
  && sed -i 's|^\([[:space:]]*\)meson build |\1meson build -Dcpu_instruction_set=x86-64-v2 |' script/build_dpdk.sh \
  && grep -q 'meson build -Dcpu_instruction_set=x86-64-v2 ' script/build_dpdk.sh \
  && MTL_PREFIX_ARGS="-Dtests=false" ./script/build_dpdk.sh -f \

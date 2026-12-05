@@ -2422,6 +2422,11 @@ def _parse_sdp(path):
         if h: info["height"] = int(h.group(1))
         if "interlace" in params:
             info["interlaced"] = True
+        # TROFF (ST 2110-21 §8.2, microseconds): the sender's declared offset from the frame epoch.
+        # Handed to the 2110-21 probe as its tr_offset; absent = the standard default (TRO_DEFAULT).
+        troff = re.search(r"(?:^|;)\s*TROFF=(\d+)", params)
+        if troff and int(troff.group(1)) > 0:
+            info["troff_us"] = int(troff.group(1))
         if fr:
             num = int(fr.group(1)); den = int(fr.group(2)) if fr.group(2) else 1
             fps = num / den
@@ -2801,7 +2806,9 @@ def _video_session(info, idxs, iface=IFACE):
             "width": info["width"], "height": info["height"], "fps": info["fps"],
             "interlaced": bool(info.get("interlaced")), "field_order": fo, "bit_depth": BIT_DEPTH,
             "ring": V_RING, "hdr": HDR,
-            "targets": [_video_target(i) for i in idxs]},
+            "targets": [_video_target(i) for i in idxs],
+            # Only when the SDP declares one: the session signature of every other input is unchanged.
+            **({"troff_us": info["troff_us"]} if info.get("troff_us") else {})},
             iface, info.get("mcast2"), info.get("port2"))
 
 
@@ -2896,6 +2903,23 @@ def _troff_us(fps, height, interlaced, shift_us):
     return int(round(tro + min(float(shift_us), period_us / 2.0)))
 
 
+_ENGINE_TROFF_RE = re.compile(r"TROFF=(\d+)")
+
+def _engine_troff_us(i):
+    """(seen, troff_us) from the SDP the engine itself wrote for TX slot i, if it writes one.
+
+    The bobi2110d engine applies the whole epoch shift and writes /tmp/mtl_tx{i}.sdp; libmtl clamps
+    the shift to half a period and writes nothing. `_troff_us` models libmtl: on 2026-12-05 the NMOS
+    SDP of a 14000 us output under bobi2110d announced TROFF=10764 while the engine sent at 14764,
+    so a receiver trusting NMOS judged it 4 ms late. The engine's own value wins when it has one;
+    a file without TROFF means TRO_DEFAULT (None)."""
+    try:
+        with open(os.path.join(SDP_DIR, "mtl_tx{}.sdp".format(i))) as f:
+            m = _ENGINE_TROFF_RE.search(f.read())
+    except OSError:
+        return False, None
+    return True, (int(m.group(1)) if m else None)
+
 def _tx_sdp(i, t):
     """SDP ST 2110-20 d'un slot TX. Si mcast2/udp_port2 présents (SMPTE 2022-7),
     génère un unique SDP avec deux sections m=video (leg0 + leg1)."""
@@ -2939,6 +2963,9 @@ def _tx_sdp(i, t):
     # (epoch_shift_us > 0). Until 2026-11-28 it went out as a separate `a=troff:` line in 90 kHz
     # ticks, which no receiver reads.
     _troff = _troff_us(_fps, h, interlaced, int(t.get("epoch_shift_us") or 0))
+    _seen, _eng = _engine_troff_us(i)
+    if _seen:
+        _troff = _eng
     if _troff is not None:
         fmtp += " TROFF={};".format(_troff)
     leg0 = (

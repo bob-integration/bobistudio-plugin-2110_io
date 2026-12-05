@@ -1,7 +1,13 @@
 {
-  "version": "0.108.10",
-  "date": "2026-12-04",
+  "version": "0.108.11",
+  "date": "2026-12-05",
   "changes": {
+    "Heure du moteur sous verrou, sonde TROFF (0.108.11)": [
+      "★ Sur dl-360-1 le 04/12, les sorties partaient 76 ms en retard alors que le moteur se disait verrouillé à −6 ns. Cause la plus probable : deux fils écrivaient en même temps dans l'horloge de la carte E810, sans verrou, et désaccordaient ses compteurs. Toutes les écritures dans l'horloge de la carte passent désormais par un seul verrou. Les lectures en restent dehors : une première version les y mettait aussi, et l'émission, qui lit l'horloge à chaque image, attendait chaque réglage. Résultat : une image envoyée en retard chaque seconde (1 921 images non conformes en 10 min, contre 1 après correction, mesuré par Driver le 04/12).",
+      "Nouveau témoin publié sur :8080 (`ptp.phc_skew_ns`) : l'heure de la carte lue juste après chaque message Sync, moins l'heure de réception de ce Sync. Quelques microsecondes normalement ; il aurait affiché 76 ms.",
+      "Sonde 2110-21 des entrées : une source qui déclare TROFF= dans son SDP est jugée sur ce décalage, et non plus sur la valeur par défaut. Sans TROFF, rien ne change. Valeur retenue publiée par entrée (`tr_offset_us`). Le décalage est posé à la première trame analysée (libmtl ne crée l'analyseur qu'après avoir reconnu le format), et un nouveau SDP du même flux le met à jour sans recréer la session. Mesuré sur dl-360-1 le 05/12 : deux sorties à 2764 et 14764 µs, jugées conformes (narrow), qui étaient déclarées non conformes à tort.",
+      "SDP des sorties : quand le moteur écrit lui-même son SDP (`/tmp/mtl_tx<n>.sdp`, moteur bobi2110d), son TROFF fait foi. Le calcul du contrôleur plafonne la marge à une demi-période, comme libmtl : une sortie à 14 000 µs était annoncée à 10764 au lieu de 14764 dans NMOS."
+    ],
     "Changer le format d'une sortie ne coupe plus les entrées du port (0.108.10)": [
       "★ Sur E810, changer le format d'une sortie coupait toutes les entrées du même port pendant 15 à 18 s (mesuré sur dl-360-1 le 03/12). Le nouveau débit passe par un commit de la hiérarchie TM, qui arrête et relance le port. Trois causes, trois corrections : le lien était renégocié à chaque relance (~7 s), le switch oubliait les abonnements multicast du port, et personne ne les lui redisait. Mesuré après correction : 0 paquet perdu, au plus une image.",
       "DPDK ice : un lien déjà monté n'est plus renégocié au démarrage du port (patch_ice_keep_link_up), et il reste monté à l'arrêt (link_state_on_close=up, posé pour les seuls ports E810).",

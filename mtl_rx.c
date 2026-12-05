@@ -246,6 +246,13 @@ extern bool mt_bobi_ptp_path_delay(void* impl, int port, long long* out_ns);
 /* bobi.studio: ns since the last accepted Sync/Delay exchange (patch_ptp_offset_getter); false
  * before the first one. The orchestrator's frozen-reference alarm reads it. */
 extern bool mt_bobi_ptp_exchange_age(void* impl, int port, unsigned long long* out_ns);
+/* bobi.studio: PHC read right after a Sync minus that Sync's RX stamp (patch_ptp_phc_lock): processing
+ * delay plus the skew between the E810 main timer and its PHY timers. Microseconds when sane. */
+extern bool mt_bobi_ptp_phc_skew(void* impl, int port, long long* out_ns);
+/* bobi.studio: 2110-21 probe tr_offset of an RX video session (patch_rx_tp_troff). ns <= 0 only reads
+ * it back. 0 on success, <0 when the session has no timing parser. */
+extern int mt_bobi_st20_rx_tp_tr_offset(void* handle, double ns, double* out_ns);
+extern int mt_bobi_st20p_rx_tp_tr_offset(void* handle, double ns, double* out_ns);
 /* Dernier delta PHC<->GM SIGNE : « offset from master » une fois le PHC asservi en frequence
  * (cf. patch_ptp_adjust_freq). L'offset corrige en LOGICIEL n'a plus d'objet dans ce regime. */
 extern bool mt_bobi_ptp_last_delta(void* impl, int port, long long* out_ns);
@@ -652,6 +659,9 @@ struct sess {
   double   tp_cinst_sum, tp_vrx_sum; /* Σ des moyennes/trame (÷ tp_cnt = moyenne de fenêtre) */
   int32_t  tp_fpt, tp_latency; /* dernières valeurs (ns) de la fenêtre */
   uint32_t tp_cnt;             /* nb de trames échantillonnées dans la fenêtre */
+  int      troff_us;           /* TROFF declared by the source SDP (us), 0 = none: the probe keeps its default */
+  int      tp_tr_offset_us;    /* tr_offset the probe actually uses (us), 0 = unknown */
+  int      tp_pipeline;        /* 1 = st20p handle (vh), 0 = raw st20 slice handle (sl_rx) */
   /* ── TRANSPORT PAR SESSION (2026-08-27) — le trou que la sonde du scope documentait ──────
    * Jusqu'ici les seuls compteurs de paquets publiés étaient ceux du PORT (`mtl_stats`),
    * agrégés sur TOUTES les sessions : « 9 478 paquets jetés » ne désignait aucun flux, et un
@@ -1178,8 +1188,16 @@ static int tp_wanted(void) {
 /* Accumule le tp_meta d'une trame RX vidéo dans la fenêtre de stats de la session (lockless : appelé
  * seulement depuis video_rx_thread ; write_stats lit+reset). tp = frame->tp[port] (NULL si le parser
  * n'a pas encore de verdict pour cette trame — début de flux/trame incomplète). */
+static int tp_apply_troff(struct sess* s, int pipeline, int quiet);
 static void accum_tp(struct sess* s, const struct st20_rx_tp_meta* tp) {
   if (!tp) return;
+  /* With the parser on, libmtl allocates it only once the format is detected from the first
+   * packets, so the TROFF set at session creation found no parser (-ENOENT) and the probe kept its
+   * default tr_offset: on 2026-12-05 every source with a TROFF read "fpt exceed tr_offset". The
+   * first meta proves the parser exists: apply it now, and drop this frame, judged with the old one. */
+  if (s->troff_us > 0 && s->tp_tr_offset_us != s->troff_us) {
+    if (tp_apply_troff(s, s->tp_pipeline, 1) == 0) return;
+  }
   int v = (int)tp->compliant;                 /* FAILED=0 < WIDE=1 < NARROW=2 */
   if (s->tp_worst < 0 || v < s->tp_worst) {   /* garder le PIRE verdict + sa cause */
     s->tp_worst = v;
@@ -1561,6 +1579,28 @@ static void _abort_video_setup(struct sess* s) {
 
 /* Setup RX vidéo MODE TRANCHE (raw st20, ST20_TYPE_SLICE_LEVEL). Prérequis vérifiés par
  * l'appelant : SLICE_MODE=1, progressive, height divisible par SLICE_LINES. */
+/* 2110-21 probe: a source that declares TROFF in its SDP is judged against THAT offset, not the
+ * default one (fpt threshold and vrx start). Without TROFF the probe is left exactly as it was. */
+/* Returns 0 when the probe now uses that offset. At session creation the parser does not exist yet
+ * (-ENOENT, see accum_tp): `quiet` keeps that expected miss out of the log, accum_tp retries. */
+static int tp_apply_troff(struct sess* s, int pipeline, int quiet) {
+  double ns = s->troff_us > 0 ? s->troff_us * 1000.0 : 0.0, cur = 0.0;
+  if (!s->tp_enabled) return -1;
+  s->tp_pipeline = pipeline;
+  void* h = pipeline ? (void*)s->vh : (void*)s->sl_rx;
+  int ret = pipeline ? mt_bobi_st20p_rx_tp_tr_offset(h, ns, &cur) : mt_bobi_st20_rx_tp_tr_offset(h, ns, &cur);
+  if (ret < 0) {
+    if (!quiet || ret != -ENOENT)
+      fprintf(stderr, "mtl_rx: tr_offset %s:%d unavailable (%d)\n", s->mcast, s->udp_port, ret);
+    return ret;
+  }
+  s->tp_tr_offset_us = (int)(cur / 1000.0 + 0.5);
+  if (s->troff_us > 0)
+    fprintf(stderr, "mtl_rx: %s:%d TROFF=%d us from the SDP, probe tr_offset %d us\n",
+            s->mcast, s->udp_port, s->troff_us, s->tp_tr_offset_us);
+  return 0;
+}
+
 static int setup_video_slice_rx(struct sess* s) {
   s->slice_on = 1;
   s->slice_lines = slice_lines_env();
@@ -1605,6 +1645,7 @@ static int setup_video_slice_rx(struct sess* s) {
     pthread_mutex_destroy(&s->sl_mx); pthread_cond_destroy(&s->sl_cv);
     return -1;
   }
+  tp_apply_troff(s, 0, 1);
   if (open_targets(s) != 0) {
     for (int ti = 0; ti < s->ntg; ti++)
       if (s->tg[ti].writer) { mxlReleaseFlowWriter(g_mxl, s->tg[ti].writer); s->tg[ti].writer = NULL; }
@@ -1673,6 +1714,7 @@ static int setup_video(struct sess* s) {
 
   s->vh = st20p_rx_create(s->st, &ops);
   if (!s->vh) { fprintf(stderr, "mtl_rx: st20p_rx_create fail (video %s:%d)\n", s->mcast, s->udp_port); return -1; }
+  tp_apply_troff(s, 1, 1);
   s->src_framesize = st20p_rx_frame_size(s->vh);   /* = taille CHAMP si entrelacé (st_frame_size/2) */
   s->slotsize = s->conv8 ? s->src_framesize / 2 : s->src_framesize;
   /* Champ-natif : 1 grain = 1 CHAMP (= slotsize, déjà ½ trame en entrelacé côté libmtl) ou 1 trame
@@ -3406,6 +3448,8 @@ static int parse_session_into(struct json_object* j, struct sess* s) {
     s->tff = strcmp(jstr(j,"field_order","tff"), "bff") != 0;   /* défaut TFF ; "bff" → 0 */
     s->bit_depth=jint(j,"bit_depth",10);
     s->epoch_shift_us=jint(j,"epoch_shift_us",0);   /* TX : émission décalée (µs, 0=off, TROFF 2110-21) */
+    s->troff_us=jint(j,"troff_us",0);               /* RX: TROFF of the source SDP (us), 0 = none */
+    if (s->troff_us < 0) s->troff_us = 0;
     if (s->epoch_shift_us < 0) s->epoch_shift_us = 0;
   } else if (s->kind == K_AUDIO) {
     s->channels=jint(j,"channels",8);
@@ -3513,6 +3557,12 @@ static void reconcile(struct sess* reg, const char* path, mtl_handle st, const c
     for (int i = 0; i < MAX_SESS; i++)
       if (reg[i].used && !reg[i].seen && !strcmp(reg[i].sig, want.sig)) {
         reg[i].seen = 1;
+        /* RX: a new SDP for the same flow may declare another TROFF (the sender changed its epoch
+         * shift). TROFF is not in the sig, so the session is kept: hand the new value to it and
+         * accum_tp applies it on the next judged frame. Seen on 2026-12-05: a receiver kept judging
+         * a 14764 us sender against the 3764 of its first subscription. */
+        if (reg[i].role != ROLE_TX && want.troff_us > 0 && reg[i].troff_us != want.troff_us)
+          reg[i].troff_us = want.troff_us;
         /* bobi.studio: TX — sig identique même si la SOURCE diffère (source hors-sig). On PROPAGE la
          * nouvelle source à la session VIVANTE (le thread rouvre son reader) au lieu de détruire+
          * recréer → aucun st20p_tx_create, aucun commit RL, aucun dé-lock PTP de la flotte. */
@@ -3614,7 +3664,7 @@ static void write_stats(struct sess* reg, uint64_t last[][MAX_TG], uint64_t last
     /* SONDE 2110-21 : fragment conformité (compliant/cause/cinst/vrx/fpt/latency) calculé UNE fois
      * par session (le tp_meta est une propriété du flux, commun à toutes les cibles fan-out), puis
      * concaténé à chaque stats-file. Lecture+reset de la fenêtre ici (lockless, cf. accum_tp). */
-    char tpbuf[320]; tpbuf[0] = '\0';
+    char tpbuf[384]; tpbuf[0] = '\0';
     if (s->tp_enabled && s->tp_cnt > 0) {
       int w = s->tp_worst >= 0 && s->tp_worst < 3 ? s->tp_worst : 0;
       char cbuf[80]; cbuf[0] = '\0';
@@ -3622,10 +3672,10 @@ static void write_stats(struct sess* reg, uint64_t last[][MAX_TG], uint64_t last
       snprintf(tpbuf, sizeof(tpbuf),
                ", \"compliant\": \"%s\"%s, \"cinst_max\": %d, \"cinst_avg\": %.1f, "
                "\"vrx_max\": %d, \"vrx_min\": %d, \"vrx_avg\": %.1f, \"vrx_span\": %d, "
-               "\"fpt\": %d, \"latency\": %d",
+               "\"fpt\": %d, \"latency\": %d, \"tr_offset_us\": %d",
                TP_VERDICT[w], cbuf, s->tp_cinst_max, s->tp_cinst_sum / s->tp_cnt,
                s->tp_vrx_max, s->tp_vrx_min, s->tp_vrx_sum / s->tp_cnt, s->tp_vrx_span_max,
-               s->tp_fpt, s->tp_latency);
+               s->tp_fpt, s->tp_latency, s->tp_tr_offset_us);
     }
     /* TRANSPORT PAR SESSION : lecture + reset de la fenêtre, même modèle que le bloc tp.
      * ⚠ PUBLIÉ MÊME À ZÉRO quand des trames ont été comptées. Un compteur de pertes ABSENT et
@@ -3922,6 +3972,11 @@ static void write_port_stats(mtl_handle st) {
       unsigned long long age = 0;
       if (mt_bobi_ptp_exchange_age(st, cp, &age)) fprintf(f, ", \"exchange_age_s\": %.2f", age / 1e9);
       else                                        fprintf(f, ", \"exchange_age_s\": null");
+    }
+    {
+      long long skew = 0;
+      if (mt_bobi_ptp_phc_skew(st, cp, &skew)) fprintf(f, ", \"phc_skew_ns\": %lld", skew);
+      else                                     fprintf(f, ", \"phc_skew_ns\": null");
     }
     /* BMCA shadow: published as is (step 2 of docs/chantiers/BMCA_LIBMTL.md); absent if the
      * buffer is too small, never a truncated object. */
