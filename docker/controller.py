@@ -191,6 +191,54 @@ def _mtl_ports_read():
     return data
 
 
+_b2d_ptp_seen = {}
+
+
+def _bobi2110d_ptp(pj, seen):
+    """PTP block of the bobi2110d engine, translated to the libmtl one the orchestrator reads.
+
+    bobi2110d writes it under `bobi2110d.ptp` with its own keys (`state`, `gm`, no `locked`): left
+    as is, the :8080 payload had no `ptp` and the PTP page reported the engine clock as absent
+    while it was locked (dl-360-1, 2026-12-06). `exchange_age_s` is derived from `samples_fwd`
+    against the daemon's own `ts`, so a frozen reference is still caught. `seen` keeps the last
+    counter and the `ts` it changed at."""
+    d = (pj.get("bobi2110d") or {}).get("ptp") if isinstance(pj.get("bobi2110d"), dict) else None
+    if not isinstance(d, dict):
+        return None
+    ts, samples = pj.get("ts"), d.get("samples_fwd")
+    age = None
+    if isinstance(ts, (int, float)) and isinstance(samples, int) and samples > 0:
+        if seen.get("samples") != samples:
+            seen.update(samples=samples, ts=ts)
+        age = round(max(0.0, ts - seen["ts"]), 1)
+    # States: « calé » (the only locked one), « non calé », « perdu » (master lost), « absent »
+    # (PTP client off).
+    state = d.get("state")
+    locked = state == "calé"
+    ifaces = [p.get("port") for p in (pj.get("ports") or []) if isinstance(p, dict)]
+    out = {"synced": locked, "locked": locked, "offset_ns": d.get("offset_ns"),
+           "path_delay_ns": d.get("path_delay_ns"), "domain": d.get("domain"),
+           "gm_identity": d.get("gm") or "", "exchange_age_s": age, "engine": "bobi2110d",
+           "port_ifaces": ifaces}
+    for k in ("state", "master", "rate_ppb", "servo_rms_ns", "steps", "master_changes",
+              "master_losses", "host_clock"):
+        if k in d:
+            out[k] = d[k]
+    # The engine elects and follows its master itself, and `gm` is the grandmaster of the Announce
+    # body (`master` is the boundary clock): the BMCA block in active mode, which is what the
+    # orchestrator needs to write a=ts-refclk:ptp in the NMOS SDP.
+    if state != "absent":
+        hexs = (d.get("gm") or "").replace(".", "").replace(":", "").replace("-", "")
+        gm_sdp = "-".join(hexs[i:i + 2] for i in range(0, 16, 2)).upper() if len(hexs) == 16 else None
+        port = d.get("port")
+        slave = ifaces.index(port) if state != "perdu" and port in ifaces else None
+        out["bmca_shadow"] = {"mode": "active", "slave_port": slave, "writer_port": slave,
+                              "parent": d.get("master"), "gm_identity": gm_sdp,
+                              "agrees": slave is not None and gm_sdp is not None,
+                              "changes": d.get("master_changes")}
+    return out
+
+
 def _mtl_port_entry(iface):
     """Entrée du contrat mtl_ports.json pour le port `iface` (clé 'port' = ifname|BDF), ou None."""
     d = _mtl_ports_read()
@@ -1789,6 +1837,8 @@ class MetricsHandler(BaseHTTPRequestHandler):
         # payload sans "ptp" (rétro-compat : l'orchestrateur retombe sur pmc/ptp4l kernel).
         _pj = _mtl_ports_read() or {}
         _ptp = _pj.get("ptp") if isinstance(_pj, dict) else None
+        if not isinstance(_ptp, dict) and isinstance(_pj, dict):
+            _ptp = _bobi2110d_ptp(_pj, _b2d_ptp_seen)
         if isinstance(_ptp, dict):
             _ptp = dict(_ptp)
             _ptp.setdefault("gm_id", _ptp.get("gm_identity", ""))

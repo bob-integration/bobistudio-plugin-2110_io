@@ -1,7 +1,10 @@
 {
-  "version": "0.108.11",
-  "date": "2026-12-05",
+  "version": "0.108.12",
+  "date": "2026-12-06",
   "changes": {
+    "Page PTP et ts-refclk sous le moteur bobi2110d (0.108.12)": [
+      "Sous le moteur bobi2110d, la page PTP disait « client PTP du moteur absent » alors que le moteur était calé, et le SDP des sorties n'avait aucune ligne a=ts-refclk. Le contrôleur traduit maintenant l'état PTP de bobi2110d dans le format que lit l'orchestrateur : calage, écart, délai, domaine, grand maître, âge du dernier échange, et le maître élu, d'où NMOS tire a=ts-refclk:ptp. Un client « perdu » n'annonce aucun maître."
+    ],
     "Heure du moteur sous verrou, sonde TROFF (0.108.11)": [
       "★ Sur dl-360-1 le 04/12, les sorties partaient 76 ms en retard alors que le moteur se disait verrouillé à −6 ns. Cause la plus probable : deux fils écrivaient en même temps dans l'horloge de la carte E810, sans verrou, et désaccordaient ses compteurs. Toutes les écritures dans l'horloge de la carte passent désormais par un seul verrou. Les lectures en restent dehors : une première version les y mettait aussi, et l'émission, qui lit l'horloge à chaque image, attendait chaque réglage. Résultat : une image envoyée en retard chaque seconde (1 921 images non conformes en 10 min, contre 1 après correction, mesuré par Driver le 04/12).",
       "Nouveau témoin publié sur :8080 (`ptp.phc_skew_ns`) : l'heure de la carte lue juste après chaque message Sync, moins l'heure de réception de ce Sync. Quelques microsecondes normalement ; il aurait affiché 76 ms.",
