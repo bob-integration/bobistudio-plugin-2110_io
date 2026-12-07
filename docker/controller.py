@@ -3640,6 +3640,19 @@ def _ports_need_relaunch():
     return False
 
 
+def _sorts_extra_flows_in_software(pj):
+    """True when the running engine is bobi2110d, read from the ports file it writes
+    (`/tmp/mtl_ports.json`, key `bobi2110d`). From image -8 on, a flow that finds no free
+    dedicated queue goes to the software sort of the unfiltered queue instead of failing, so a
+    relaunch to widen the queue reserve buys nothing and cuts every output while the engine
+    restarts (~18 s measured on 2026-12-07). libmtl does need the relaunch: it keeps it.
+    Unknown engine (file not written yet): False, the historical behaviour."""
+    return isinstance(pj, dict) and isinstance(pj.get("bobi2110d"), dict)
+
+
+_budget_skip_sig = None    # config signature for which the skipped relaunch was already logged
+
+
 def _manager_loop():
     """Calcule l'ensemble RX voulu (SDP actifs, groupés par source pour le fan-out) et RÉÉCRIT le
     config. Le daemon mtl_rx — lancé UNE fois et MAINTENU en vie (mtl_init à vie) — réconcilie les
@@ -3649,6 +3662,7 @@ def _manager_loop():
     stable depuis _RELAUNCH_SETTLE_S) pour regrouper une rafale d'abonnements en une seule réinit."""
     global _mtl_proc, _cur_sig, _fail_streak, _xdp_sessions_active, _xdp_active_per_iface, _sig_changed_at, _ip_check_at
     global _tx_budget_warned, _tx_sessions_dropped, _tx_active_per_iface, _rx_active_per_iface
+    global _budget_skip_sig
     while True:
         groups = {}        # (mcast, port) → {"info": sdp, "idxs": [..]} — fan-out même-source
         for idx in range(N_VIDEO):
@@ -3863,6 +3877,14 @@ def _manager_loop():
         need_budget = (_mtl_proc is not None and not dead
                        and _ports_need_relaunch()
                        and (time.time() - _sig_changed_at) >= _RELAUNCH_SETTLE_S)
+        if need_budget and _sorts_extra_flows_in_software(_mtl_ports_read()):
+            need_budget = False
+            if _budget_skip_sig != _cur_sig:
+                _budget_skip_sig = _cur_sig
+                print("mtl_rx: queue demand above the reserve ({} rx / {} tx alloc vs {} / {} "
+                      "reserved): no relaunch, bobi2110d sorts the extra flows in software".format(
+                          _rx_queues_alloc, _tx_queues_alloc,
+                          _rx_queues_reserved, _tx_queues_reserved), flush=True)
         # HORLOGE AU REPOS (socle DPDK) : sur un port full-PF DPDK il n'y a plus de netdev kernel,
         # donc plus de ptp4l — la SEULE horloge du nœud est le client PTP interne de libmtl, qui
         # n'existe que tant que mtl_rx tourne (mtl_init). Tant que le daemon n'était lancé qu'au 1ᵉʳ

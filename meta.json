@@ -1,7 +1,10 @@
 {
-  "version": "0.108.12",
-  "date": "2026-12-06",
+  "version": "0.108.13",
+  "date": "2026-12-07",
   "changes": {
+    "Plus de relance du moteur bobi2110d pour le budget de files (0.108.13)": [
+      "Le 07/12, l'ajout de sept entrées à chaud a porté la demande de files de réception au-delà de la réserve (35 contre 24). Le contrôleur a alors relancé tout le moteur pour agrandir la réserve, et toutes les sorties ont été coupées environ 18 s. Sous bobi2110d (image -8 et suivantes), un flux sans file dédiée libre passe en tri logiciel au lieu d'échouer : la relance ne servait à rien. Le contrôleur ne relance donc plus pour ce motif quand le moteur est bobi2110d, et l'écrit une fois dans le journal. Sous libmtl, la relance reste."
+    ],
     "Page PTP et ts-refclk sous le moteur bobi2110d (0.108.12)": [
       "Sous le moteur bobi2110d, la page PTP disait « client PTP du moteur absent » alors que le moteur était calé, et le SDP des sorties n'avait aucune ligne a=ts-refclk. Le contrôleur traduit maintenant l'état PTP de bobi2110d dans le format que lit l'orchestrateur : calage, écart, délai, domaine, grand maître, âge du dernier échange, et le maître élu, d'où NMOS tire a=ts-refclk:ptp. Un client « perdu » n'annonce aucun maître."
     ],
